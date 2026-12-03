@@ -119,6 +119,7 @@ Options:
 - [Ship guide](RUST.md) · [Decision log D1–D26](docs/migration/DECISIONS.md)
 - [Technical validation report](docs/research/TECHNICAL_REPORT.md) — evidence, failure paths, limits
 - [Real OVS switches + rootless](docs/research/REAL_SWITCHES_ROOTLESS.md) — OVS, Podman, benchmarks, runbook
+- [Routing and tenancy research workflow](docs/research/ROUTING_WORKFLOW.md) — validated presets, torus generation, and evidence
 - [Implementation report](docs/research/IMPLEMENTATION_REPORT.md) — consolidated changes, evidence, defects, and remaining work
 - [Roadmap](ROADMAP.md) — implemented designs, next scenarios, rootless requirements
 - [Changelog](CHANGELOG.md) — unreleased changes and fixes

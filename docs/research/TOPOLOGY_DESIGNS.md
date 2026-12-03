@@ -491,9 +491,8 @@ with router loopbacks as the destinations. It validates default-only export,
 then removes and restores one loopback announcement while both eBGP sessions
 stay established. The hub's BGP and kernel tables and the data-plane probes
 show the affected prefix disappearing and returning. The other spoke's route
-and hub-to-spoke reachability serve as controls. See the
-[runner guide](../../example/README.md#bgp-prefix-withdrawal-and-restoration)
-for the rootless command.
+and hub-to-spoke reachability serve as controls. See the BGP withdrawal and
+restoration section of `example/README.md` for the rootless command.
 
 **Feasibility.** High; small and fast.
 
@@ -501,6 +500,7 @@ for the rootless command.
 
 ---
 
+(d09-torus)=
 ## D09 — Torus / high-radix fabric at scale
 
 **Purpose.** Scale, path diversity, and ECMP under a regular high-radix graph.
