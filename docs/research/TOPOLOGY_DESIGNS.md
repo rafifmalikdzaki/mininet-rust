@@ -506,11 +506,10 @@ for the rootless command.
 **Purpose.** Scale, path diversity, and ECMP under a regular high-radix graph.
 
 The routed variant uses a torus of router-hosts with one server per router.
-[`scripts/generate_torus.py`](../../scripts/generate_torus.py) generates the
-graph, port assignments, and per-router OSPF configurations for both sizes.
-See [the D09 walkthrough](../../example/README.md#d09-routed-torus) for the
-4×4 rootless run and the 6×6 plan-only preview. The built-in `torus,4,4,1`
-topology models a switch-based variant.
+`scripts/generate_torus.py` generates the graph, port assignments, and
+per-router OSPF configurations for both sizes. The D09 walkthrough in
+`example/README.md` covers the 4×4 rootless run and the 6×6 plan-only preview.
+The built-in `torus,4,4,1` topology models a switch-based variant.
 
 | Item | Plan |
 |---|---|
