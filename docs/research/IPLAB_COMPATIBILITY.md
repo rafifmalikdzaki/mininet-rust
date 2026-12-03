@@ -29,7 +29,7 @@ The Rust scenario entry point is documented in `example/README.md`. [IPLab build
 
 The compiler should return a runnable scenario only when every requested behavior is supported. For an unsupported capability, return a diagnostic with the source field and node or interface ID. Keep preview and execution separate. Preserve upstream author and license notices if we distribute copied example definitions, configs, or guide text. [Upstream license](https://github.com/mininet-iplab/mininet-iplab/blob/e7350122a5ea40490867be1294066708c4755336/LICENSE)
 
-The pilot retains names that the Rust runner accepts and uses the source IDs to match link endpoints. Keep the source JSON beside the native scenario. The broader importer needs a deterministic namespace-name mapping for longer names and names with hyphens, plus an import manifest that preserves authored display names and interface IDs for the UI and diagnostics.
+The importer retains names that the Rust runner accepts and uses the source IDs to match link endpoints. Keep the source JSON beside the native scenario. The broader importer needs a deterministic namespace-name mapping for longer names and names with hyphens, plus an import manifest that preserves authored display names and interface IDs for the UI and diagnostics.
 
 ## Example-by-example porting order
 
@@ -37,8 +37,8 @@ Counts refer to the pinned Canvas definitions. The order reflects shared impleme
 
 | Order | IPLab example | Nodes / links | Reuse and remaining work | Acceptance |
 |---:|---|---:|---|---|
-| 1 | `static-lab` | 4 / 3 | Existing namespaces and veth links. Translate dual-stack endpoint addresses, host gateways, and static FRR seed routes. | IPv4 and IPv6 echo work in both directions. Use the authored topology and explicit ports. |
-| 2 | `ospf-lab` | 18 / 18 | Reuse managed OSPF, OVS, and D02. Import one FRR seed per router and preserve area and timer semantics. | Expected adjacencies reach Full and representative routes work across all three areas. |
+| 1 | `static-lab` | 4 / 3 | **Live verified.** Preserves dual-stack endpoint addresses and host gateways and translates static FRR seed routes. | IPv4 and IPv6 echo work in both directions. Use the authored topology and explicit ports. |
+| 2 | `ospf-lab` | 18 / 18 | **Live verified.** Imports one managed FRR OSPF seed per router and maps plain switches to native Linux bridges. | Nine expected adjacencies reach Full across backbone area 0 and areas 1–3. All 24 ordered cross-area client pings pass. |
 | 3 | `bgp-path-lab` | 8 / 9 | Reuse single-protocol managed BGP, ECMP probes, and FRR seed handling. | Best path and multipath match the lesson's policy cases. |
 | 4 | `vlan-lab` | 8 / 8 | Reuse OVS, VLAN, and redundant fabric scenarios. Map access/trunk ports, tagged subinterfaces, RSTP, and switch priority. | VLAN isolation and routed access match the definition. Failover uses the remaining trunk. |
 | 5 | `bgp-lab` | 15 / 18 | Add simultaneous OSPF and BGP under one router lifecycle. Model trusted startup behavior explicitly or substitute declarative equivalents for the shipped fixture. | Internal and external sessions converge across the three ASes with expected path policy. |
@@ -79,4 +79,53 @@ target/debug/experiment-runner --validate runs/static-iplab.json
 
 The pilot emits a native scenario for the static host/router subset and reads static routes as data. It initializes the network from the seed snapshot. Interactive FRR configuration saves and per-group copies are later work. Use separate research steps to assert connectivity or inject a fault.
 
-At the pinned revision, all 14 examples were inspectable. The importer accepted `static-lab` for conversion and returned diagnostics for the other 13. The Rust runner validated four nodes and three links. A rootless replay passed all four directional IPv4 and IPv6 checks with 3/3 replies each. The container's post-run inventory showed zero remaining named network namespaces or veth interfaces.
+All 14 pinned definitions are inspectable. The static pilot validated four nodes and three links. A rootless replay passed all four directional IPv4 and IPv6 checks with 3/3 replies each. The container's post-run inventory showed zero remaining named network namespaces or veth interfaces.
+
+
+## Replay the pinned OSPF lab under rootless Podman
+
+The importer preserves the authored ports, router IDs, areas, and summaries. It
+sets IPv4 forwarding, stages Zebra and ospfd through the runner, and uses Linux
+bridges for the three plain switches. Seeded timers are authoritative. For
+inline OSPF configurations, Canvas `fast_timers` applies hello 1 s and dead
+3 s before any explicitly configured timers. Keep the generated `.json.frr`
+directory beside the scenario JSON.
+
+Run from the repository root with a loaded research image. The following
+commands extract the pinned upstream assets into a fresh replay directory.
+
+```sh
+iplab=/path/to/mininet-iplab
+image=localhost/mininet-research:swarm-landed
+rev=e7350122a5ea40490867be1294066708c4755336
+mkdir -p runs
+work=$(mktemp -d "$PWD/runs/iplab-ospf.XXXXXX")
+mkdir "$work/source"
+git -C "$iplab" archive "$rev" LICENSE examples/definitions/ospf-lab.json \
+  frr-config/ospf-lab | tar -x -C "$work/source"
+printf '%s\n' "$rev" > "$work/source/revision.txt"
+python3 scripts/import_iplab.py convert "$work/source/examples/definitions/ospf-lab.json" \
+  --asset-root "$work/source" -o "$work/ospf-lab.json"
+python3 scripts/tests/verify_iplab_ospf.py "$work/ospf-lab.json" "$work/ospf-lab-verify.json"
+podman run --rm --network none -v "$work:/runs" \
+  --entrypoint /usr/local/bin/experiment-runner "$image" --validate /runs/ospf-lab-verify.json
+podman run --rm --init --privileged --network none -v "$work:/runs" \
+  --entrypoint /bin/sh "$image" -ec '
+    rc=0
+    experiment-runner /runs/ospf-lab-verify.json /runs/live || rc=$?
+    test -z "$(ip netns list)"
+    test -z "$(ip -o link show type veth)"
+    test -z "$(ip -o link show type bridge)"
+    test -z "$(find /etc/frr /run/frr -maxdepth 1 -name "mnr-ospf-lab-*" -print)"
+    if pgrep -ax "zebra|ospfd"; then exit 1; fi
+    echo "OSPF namespaces, veths, bridges, daemons and pathspaces cleaned"
+    exit "$rc"
+  '
+```
+
+The verification scenario checks both directions of all nine Full adjacencies,
+the expected 2-Way state between non-designated routers on the same LAN,
+hello and dead timers, passive client interfaces, and both remote area
+summaries on all nine routers. It sends three pings for each of 24 ordered
+cross-area client pairs. The runner records step output, FRR state, and
+teardown under `$work/live`.
