@@ -1,6 +1,12 @@
 {
   "name": "clos-ebgp",
   "switch": "ovs,failMode=standalone",
+  "capture": {
+    "node": "lf1",
+    "interface": "lf1-eth2",
+    "start_step": "baseline-ping",
+    "end_step": "recovery-ping"
+  },
   "nodes": [
     {
       "name": "sp1",
@@ -109,28 +115,33 @@
       "timeout_secs": 5
     },
     {
+      "id": "baseline-ping",
       "node": "h1",
       "command": "ping -c 1 -W 2 10.10.2.2",
       "retry_secs": 60,
       "timeout_secs": 5
     },
     {
+      "id": "uplink-down",
       "node": "lf1",
       "command": "ip link set dev lf1-eth0 down",
       "timeout_secs": 5
     },
     {
+      "id": "failover-ping",
       "node": "h1",
       "command": "ping -c 1 -W 2 10.10.2.2",
       "retry_secs": 90,
       "timeout_secs": 5
     },
     {
+      "id": "uplink-up",
       "node": "lf1",
       "command": "ip link set dev lf1-eth0 up",
       "timeout_secs": 5
     },
     {
+      "id": "recovery-ping",
       "node": "h1",
       "command": "ping -c 1 -W 2 10.10.2.2",
       "retry_secs": 60,
