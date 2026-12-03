@@ -1,12 +1,10 @@
 //! `Topo` — port of `mininet/topo.py`'s `Topo` class: a `MultiGraph` plus
 //! host/switch/link option defaults and the legacy port-numbering table.
 //!
-//! Port numbering mirrors the Python original exactly: a host's first (and
-//! usually only) port is `0`, a switch's ports start at `1`; auto-assigned
-//! ports are `len(ports[node]) + base` where `base` is 1 for switches and 0
-//! for hosts.
+//! Automatic port numbering starts at `len(ports[node]) + base`, with a
+//! base of 1 for switches and 0 for hosts, then skips occupied ports.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use mn_util::{natural, natural_seq};
 
@@ -327,9 +325,29 @@ impl Topo {
         links
     }
 
+    fn next_free_port(&self, node: &str, reserved: Option<i64>) -> i64 {
+        let base = i64::from(self.is_switch(node));
+        let mut port = self.ports.len_of(node) + base;
+        if Some(port) == reserved {
+            port += 1;
+        }
+        let Some(ports) = self.ports.get(node) else {
+            return port;
+        };
+        if ports.get(port).is_none() {
+            return port;
+        }
+        let occupied: HashSet<_> = ports.iter().map(|(port, _)| port).collect();
+        while Some(port) == reserved || occupied.contains(&port) {
+            port += 1;
+        }
+        port
+    }
+
     /// Port of `addPort(src, dst, sport=None, dport=None)`: generate the port
-    /// mapping for a new edge. Auto ports are `len(ports[node]) + base` with
-    /// `base = 1` for switches and `0` for hosts. Returns `(sport, dport)`.
+    /// mapping for a new edge. Auto ports advance past occupied ports and
+    /// reserve the opposite endpoint's port on a self-link. Explicit ports
+    /// keep their requested values. Returns `(sport, dport)`.
     pub fn add_port(
         &mut self,
         src: &str,
@@ -337,24 +355,9 @@ impl Topo {
         sport: Option<i64>,
         dport: Option<i64>,
     ) -> (i64, i64) {
-        // Initialize if necessary
-        self.ports.ensure(src);
-        self.ports.ensure(dst);
-        // New port: number of outlinks + base
-        let sport = match sport {
-            Some(p) => p,
-            None => {
-                let base = if self.is_switch(src) { 1 } else { 0 };
-                self.ports.len_of(src) + base
-            }
-        };
-        let dport = match dport {
-            Some(p) => p,
-            None => {
-                let base = if self.is_switch(dst) { 1 } else { 0 };
-                self.ports.len_of(dst) + base
-            }
-        };
+        let sport = sport.unwrap_or_else(|| self.next_free_port(src, dport.filter(|_| src == dst)));
+        let dport =
+            dport.unwrap_or_else(|| self.next_free_port(dst, (src == dst).then_some(sport)));
         self.ports.insert(src, sport, dst, dport);
         self.ports.insert(dst, dport, src, sport);
         (sport, dport)
@@ -513,6 +516,47 @@ mod tests {
         assert_eq!(p1, 3);
         assert_eq!(p2, 2, "len(ports[s1])=1 + base 1 = 2");
         assert_eq!(t.port(&h, &s), Some(PortLookup::Many(vec![(0, 5), (3, 2)])));
+    }
+
+    #[test]
+    fn add_port_auto_skips_explicit_collision() {
+        let mut t = Topo::new();
+        let s = t.add_switch("s1", Attrs::new());
+        let h1 = t.add_host("h1", Attrs::new());
+        let h2 = t.add_host("h2", Attrs::new());
+        t.add_port(&s, &h1, Some(2), None);
+        let (p1, p2) = t.add_port(&s, &h2, None, None);
+        assert_eq!((p1, p2), (3, 0));
+        assert_eq!(t.port(&s, &h1), Some(PortLookup::Single(2, 0)));
+        assert_eq!(t.port(&s, &h2), Some(PortLookup::Single(3, 0)));
+        assert_eq!(t.port(&h1, &s), Some(PortLookup::Single(0, 2)));
+        assert_eq!(t.port(&h2, &s), Some(PortLookup::Single(0, 3)));
+    }
+
+    #[test]
+    fn add_port_reciprocal_for_normal_links() {
+        let mut t = Topo::new();
+        let s = t.add_switch("s1", Attrs::new());
+        let h = t.add_host("h1", Attrs::new());
+        let (sp, hp) = t.add_port(&h, &s, None, None);
+        assert_eq!(t.port(&h, &s), Some(PortLookup::Single(sp, hp)));
+        assert_eq!(t.port(&s, &h), Some(PortLookup::Single(hp, sp)));
+    }
+
+    #[test]
+    fn add_port_self_link_preserves_explicit_ports_and_reserves_the_other_endpoint() {
+        for (source, destination, expected) in [
+            (None, Some(0), (1, 0)),
+            (Some(0), None, (0, 1)),
+            (None, None, (0, 1)),
+            (Some(i64::MAX), Some(i64::MAX), (i64::MAX, i64::MAX)),
+        ] {
+            let mut topo = Topo::new();
+            assert_eq!(topo.add_port("h1", "h1", source, destination), expected);
+            let ports = topo.ports.get("h1").unwrap();
+            assert_eq!(ports.get(expected.0), Some(&("h1".into(), expected.1)));
+            assert_eq!(ports.get(expected.1), Some(&("h1".into(), expected.0)));
+        }
     }
 
     #[test]

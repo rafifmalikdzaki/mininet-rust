@@ -141,6 +141,12 @@ container-smoke:
     docker build -t mnr-rootless:ci -f container/Dockerfile .
     MNR_IMAGE=mnr-rootless:ci MNR_RUNTIME=docker sh scripts/mnr-container.sh --topo single,3 --test pingall
 
+# --- formal proofs --------------------------------------------------------------
+
+# formal proofs: Lean 4.34 invariants + Bend 2.0.40 edge-key laws
+proof:
+    sh formal/check.sh
+
 # --- docs / cleanup --------------------------------------------------------------
 
 # build the Sphinx docs under docs/_build

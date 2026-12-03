@@ -40,10 +40,10 @@ workspace compiles. Use:
    $ just test
    $ just root-tests-docker          # privileged, installs mnexec, all #[ignore]d tests
 
-Validation snapshot (2026-11-14, host + privileged Docker)
+Validation snapshot (2026-11-16, host + privileged Docker)
 ----------------------------------------------------------
 
-* unprivileged workspace + monitor: 445 passed, 0 failed, 29 ignored;
+* unprivileged workspace + monitor: 451 passed, 0 failed, 29 ignored;
 * privileged ignored suites: 29 passed, 0 failed after the ``mnexec`` gate fix;
 * all six research presets passed, plus failure injection (nonzero exit,
   timeout, missing binary, stdout mismatch) and invalid-scenario rejection;
@@ -56,6 +56,27 @@ Validation snapshot (2026-11-14, host + privileged Docker)
 * Sphinx docs build with zero warnings;
 * full evidence, limits, and recommendations: :doc:`research/TECHNICAL_REPORT`;
 * real-switch/rootless report: :doc:`research/REAL_SWITCHES_ROOTLESS`.
+
+
+
+Formal proofs (optional)
+------------------------
+
+The pure topology model has an optional proof gate:
+
+.. code-block:: console
+
+   $ elan toolchain install leanprover/lean4:v4.34.0
+   $ curl -fsSL https://bend-lang.com/install.sh -o /tmp/install-bend.sh
+   $ sh /tmp/install-bend.sh
+   $ just proof
+
+Lean proves automatic edge-key freshness, automatic port freshness with an
+optional reservation for self-links, reciprocal bindings in the insert-only
+port model, and undirected graph lookup symmetry. Bend 2 independently checks
+the executable sign-magnitude key model. The proofs cover the abstract topology
+model. Rust regression tests check the implementation, including the finite
+edge-key fallback. See ``formal/README.md`` for the proof boundaries.
 
 Benchmarks & differential scenarios
 -----------------------------------

@@ -3,7 +3,7 @@ mod frr;
 mod netem;
 
 use mn_net::{Mininet, MininetOptions};
-use mn_topo::{Attrs, Topo};
+use mn_topo::{Attrs, Topo, Value};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -135,7 +135,7 @@ fn default_switch() -> String {
     "ovs,failMode=standalone".to_string()
 }
 
-fn validate(s: &Scenario) -> Result<()> {
+fn validate(s: &Scenario) -> Result<Topo> {
     if s.name.is_empty()
         || s.name.len() > 64
         || !s
@@ -150,6 +150,7 @@ fn validate(s: &Scenario) -> Result<()> {
         return Err("switch spec must not be empty".into());
     }
     let mut nodes = HashMap::new();
+    let mut topo = Topo::new();
     for node in &s.nodes {
         if node.name.is_empty()
             || node.name.len() > 9
@@ -167,9 +168,12 @@ fn validate(s: &Scenario) -> Result<()> {
         if nodes.insert(node.name.as_str(), node.kind).is_some() {
             return Err(format!("duplicate node {}", node.name).into());
         }
+        match node.kind {
+            Kind::Host => topo.add_host(&node.name, Attrs::new()),
+            Kind::Switch => topo.add_switch(&node.name, Attrs::new()),
+        };
     }
     let mut interfaces = HashMap::new();
-    let mut counts: HashMap<&str, i64> = HashMap::new();
     for link in &s.links {
         if link.a == link.b
             || !nodes.contains_key(link.a.as_str())
@@ -177,10 +181,23 @@ fn validate(s: &Scenario) -> Result<()> {
         {
             return Err(format!("invalid link {}--{}", link.a, link.b).into());
         }
-        for (name, explicit) in [(&link.a, link.port_a), (&link.b, link.port_b)] {
-            let count = counts.entry(name.as_str()).or_default();
+        let key = topo.add_link(
+            &link.a,
+            &link.b,
+            link.port_a,
+            link.port_b,
+            None,
+            Attrs::new(),
+        );
+        let info = topo
+            .link_info(&link.a, &link.b, Some(&key))
+            .ok_or("topology link disappeared")?;
+        for (name, field) in [(&link.a, "port1"), (&link.b, "port2")] {
             let base = i64::from(matches!(nodes[name.as_str()], Kind::Switch));
-            let port = explicit.unwrap_or(*count + base);
+            let port = info
+                .get(field)
+                .and_then(Value::as_int)
+                .ok_or("topology link port disappeared")?;
             if !(base..=999).contains(&port) {
                 return Err(format!("invalid or duplicate port {name}:{port}").into());
             }
@@ -194,7 +211,6 @@ fn validate(s: &Scenario) -> Result<()> {
             if interfaces.insert(interface, name.as_str()).is_some() {
                 return Err(format!("invalid or duplicate port {name}:{port}").into());
             }
-            *count += 1;
         }
     }
     let mut step_ids = HashMap::new();
@@ -264,7 +280,7 @@ fn validate(s: &Scenario) -> Result<()> {
             );
         }
     }
-    Ok(())
+    Ok(topo)
 }
 
 fn parent_dir(path: &Path) -> &Path {
@@ -644,24 +660,6 @@ fn execute_step<'a>(
     }
 }
 
-fn topology(s: &Scenario) -> Topo {
-    let mut topo = Topo::new();
-    for node in &s.nodes {
-        match node.kind {
-            Kind::Host => {
-                topo.add_host(&node.name, Attrs::new());
-            }
-            Kind::Switch => {
-                topo.add_switch(&node.name, Attrs::new());
-            }
-        }
-    }
-    for l in &s.links {
-        topo.add_link(&l.a, &l.b, l.port_a, l.port_b, None, Attrs::new());
-    }
-    topo
-}
-
 fn run(
     s: &Scenario,
     topo: Topo,
@@ -909,7 +907,7 @@ fn real_main() -> Result<()> {
     };
     let input = fs::read(path)?;
     let scenario: Scenario = serde_json::from_slice(&input)?;
-    validate(&scenario)?;
+    let topo = validate(&scenario)?;
     let mut routers = FrrRouters::new();
     for step in &scenario.steps {
         if let Step::Frr(step) = step {
@@ -919,7 +917,6 @@ fn real_main() -> Result<()> {
             );
         }
     }
-    let topo = topology(&scenario);
     let Some((dir, hold_secs)) = run_options else {
         println!(
             "{}",
@@ -1156,9 +1153,30 @@ mod tests {
     }
 
     #[test]
-    fn rejects_collision_between_explicit_and_automatic_ports() {
-        let s: Scenario = serde_json::from_str(r#"{"name":"test","nodes":[{"name":"r1","kind":"host"},{"name":"r2","kind":"host"},{"name":"r3","kind":"host"}],"links":[{"a":"r1","b":"r2","port_a":1},{"a":"r1","b":"r3"}],"steps":[]}"#).unwrap();
-        assert!(validate(&s).is_err());
+    fn validates_the_port_allocated_after_an_explicit_port() {
+        let mut input = json!({
+            "name": "test",
+            "nodes": [
+                {"name": "r1", "kind": "host"},
+                {"name": "r2", "kind": "host"},
+                {"name": "r3", "kind": "host"}
+            ],
+            "links": [{"a": "r1", "b": "r2", "port_a": 1}, {"a": "r1", "b": "r3"}],
+            "steps": [{"node": "r1", "netem": {"action": "clear", "interface": "r1-eth2"}}]
+        });
+        let scenario = serde_json::from_value(input.clone()).unwrap();
+        let topo = validate(&scenario).unwrap();
+        assert_eq!(
+            topo.ports.get("r1").unwrap().get(2),
+            Some(&("r3".into(), 0))
+        );
+
+        input["links"][1]["port_a"] = json!(1);
+        let scenario = serde_json::from_value(input).unwrap();
+        assert!(validate(&scenario)
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate port r1:1"));
     }
 
     #[test]

@@ -1,0 +1,6 @@
+name = "mnr_proofs"
+version = "0.1.0"
+defaultTargets = ["MnrProofs"]
+
+[[lean_lib]]
+name = "MnrProofs"
