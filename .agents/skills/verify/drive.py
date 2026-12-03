@@ -144,9 +144,9 @@ ip netns list > /artifacts/namespaces.after
 ip -o link show type veth > /artifacts/veths.after
 ip -o link show type bridge > /artifacts/bridges.after
 find /etc/frr /run/frr -maxdepth 1 -name 'mnr-*' -print > /artifacts/pathspaces.after
-rc_ps=0
-pgrep -ax 'zebra|bgpd|ospfd|staticd|mnexec' > /artifacts/processes.after || rc_ps=$?
-test "$rc_ps" -le 1
+ps -A -o pid=,comm= > /artifacts/processes.snapshot
+test -s /artifacts/processes.snapshot
+awk '$2 ~ /^(zebra|bgpd|ospfd|staticd|mnexec)$/ { print }' /artifacts/processes.snapshot > /artifacts/processes.after
 for f in /artifacts/*.after; do test ! -s "$f" || exit 3; done
 echo "Cleanup verified"
 exit "$rc"
