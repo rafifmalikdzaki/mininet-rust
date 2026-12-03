@@ -19,8 +19,8 @@ The Rust scenario entry point is documented in `example/README.md`. [IPLab build
 
 | Input | What it contains | Import treatment |
 |---|---|---|
-| `examples/definitions/*.json` | Canvas schema v3 with `topology.nodes`, `topology.links[].ends`, address family, persistence, and sometimes a checkout-relative `seeds` directory. | Read first. Preserve IDs, ports, names, address family, and interface-to-node associations. Read static seeds only from the explicitly supplied upstream checkout. |
-| Exported Canvas `definition.json` | Canvas topology plus catalog metadata, layout, and optional Code section. | Support the same declarative subset. Carry layout and catalog metadata separately from execution. Reject active Code sections in the static importer. |
+| `examples/definitions/*.json` | Canvas schema v3 with `topology.nodes`, `topology.links[].ends`, address family, persistence, and sometimes a checkout-relative `seeds` directory. | Read first. Preserve IDs, ports, names, address family, and interface-to-node associations. Read static and managed routing seeds from the explicitly supplied upstream checkout. |
+| Exported Canvas `definition.json` | Canvas topology plus catalog metadata, layout, and optional Code section. | Support the same declarative subset. Carry layout and catalog metadata separately from execution. Reject active Code sections during conversion. |
 | Native archive | `iplab-package.json` uses format `mininet-iplab` and **package version 1**. It carries a definition, asset roles, generated files, and optional lesson material. | Add a package reader after the first importer. Verify version, safe relative paths, inventory, and applicable hashes. Route Canvas documents into the same importer. |
 | `examples/labs.json` and `examples/layouts/*.json` | Catalog inventory and display coordinates. | Use for discovery and display. The topology and protocol configuration come from the Canvas definition and its assets. |
 | Python-source package | The script is the authored source. The portable definition contains metadata rather than equivalent Canvas topology. | Identify this mode and require a Canvas definition or an explicit future migration path. Importing JSON should never execute Python source, generated scripts, arbitrary startup commands, or host file references. |
@@ -33,13 +33,13 @@ The importer retains names that the Rust runner accepts and uses the source IDs 
 
 ## Example-by-example porting order
 
-Counts refer to the pinned Canvas definitions. The order reflects shared implementation work and research value. A native equivalent is a starting point. Each imported example still needs its own behavior checks.
+Counts refer to the pinned Canvas definitions. The order reflects shared implementation work and research value. All 14 are inspectable. Three are convertible and live verified under rootless Podman.
 
 | Order | IPLab example | Nodes / links | Reuse and remaining work | Acceptance |
 |---:|---|---:|---|---|
 | 1 | `static-lab` | 4 / 3 | **Live verified.** Preserves dual-stack endpoint addresses and host gateways and translates static FRR seed routes. | IPv4 and IPv6 echo work in both directions. Use the authored topology and explicit ports. |
 | 2 | `ospf-lab` | 18 / 18 | **Live verified.** Imports one managed FRR OSPF seed per router and maps plain switches to native Linux bridges. | Nine expected adjacencies reach Full across backbone area 0 and areas 1–3. All 24 ordered cross-area client pings pass. |
-| 3 | `bgp-path-lab` | 8 / 9 | Reuse single-protocol managed BGP, ECMP probes, and FRR seed handling. | Best path and multipath match the lesson's policy cases. |
+| 3 | `bgp-path-lab` | 8 / 9 | **Live verified.** Imports all four seed configs into managed IPv4 BGP. | All five sessions establish. Both edge routers learn both paths for each remote customer prefix. Router ID, LOCAL_PREF, MED, multipath failover and recovery, and all eight directional client pings are checked. |
 | 4 | `vlan-lab` | 8 / 8 | Reuse OVS, VLAN, and redundant fabric scenarios. Map access/trunk ports, tagged subinterfaces, RSTP, and switch priority. | VLAN isolation and routed access match the definition. Failover uses the remaining trunk. |
 | 5 | `bgp-lab` | 15 / 18 | Add simultaneous OSPF and BGP under one router lifecycle. Model trusted startup behavior explicitly or substitute declarative equivalents for the shipped fixture. | Internal and external sessions converge across the three ASes with expected path policy. |
 | 6 | `bgp-dc-lab` | 10 / 13 | Reuse Clos, BGP, and VRF-lite. Bind links to imported VRFs and preserve FRR route-server behavior. | Expected routes appear in each VRF and tenant isolation holds. |
@@ -91,12 +91,18 @@ inline OSPF configurations, Canvas `fast_timers` applies hello 1 s and dead
 3 s before any explicitly configured timers. Keep the generated `.json.frr`
 directory beside the scenario JSON.
 
-Run from the repository root with a loaded research image. The following
-commands extract the pinned upstream assets into a fresh replay directory.
+Run from the repository root. Build the research image once for both routing
+replays, or use an already loaded image by setting `image` to its tag.
+
+```sh
+image=localhost/mininet-research:iplab
+podman build -f example/Dockerfile -t "$image" .
+```
+
+The following commands extract the pinned upstream assets into a fresh replay directory.
 
 ```sh
 iplab=/path/to/mininet-iplab
-image=localhost/mininet-research:swarm-landed
 rev=e7350122a5ea40490867be1294066708c4755336
 mkdir -p runs
 work=$(mktemp -d "$PWD/runs/iplab-ospf.XXXXXX")
@@ -129,3 +135,56 @@ hello and dead timers, passive client interfaces, and both remote area
 summaries on all nine routers. It sends three pings for each of 24 ordered
 cross-area client pairs. The runner records step output, FRR state, and
 teardown under `$work/live`.
+
+## Replay the pinned BGP path lab under rootless Podman
+
+The importer preserves the authored IPv4 peer addresses, AS numbers, router
+IDs, prefix lists, route maps, advertisements, and maximum-path settings.
+It starts Zebra and bgpd through the runner. Keep the generated `.json.frr`
+directory beside the scenario JSON.
+
+```sh
+iplab=/path/to/mininet-iplab
+rev=e7350122a5ea40490867be1294066708c4755336
+mkdir -p runs
+work=$(mktemp -d "$PWD/runs/iplab-bgp.XXXXXX")
+mkdir "$work/source"
+git -C "$iplab" archive "$rev" LICENSE examples/definitions/bgp-path-lab.json \
+  frr-config/bgp-path-lab | tar -x -C "$work/source"
+printf '%s\n' "$rev" > "$work/source/revision.txt"
+python3 scripts/import_iplab.py convert "$work/source/examples/definitions/bgp-path-lab.json" \
+  --asset-root "$work/source" -o "$work/bgp-path-lab.json"
+python3 scripts/tests/verify_iplab_bgp_path.py \
+  "$work/bgp-path-lab.json" "$work/bgp-path-verify.json" --allow-frr84-recovery
+podman run --rm --init --privileged --network none -v "$work:/runs" \
+  --entrypoint /bin/sh "$image" -ec '
+    experiment-runner --validate /runs/bgp-path-verify.json
+    rc=0
+    experiment-runner /runs/bgp-path-verify.json /runs/live || rc=$?
+    test -z "$(ip netns list)"
+    test -z "$(ip -o link show type veth)"
+    test -z "$(find /etc/frr /var/run/frr -maxdepth 1 -name "mnr-bgp-path-lab-*")"
+    for daemon in bgpd zebra mnexec; do
+      if pgrep -ax "$daemon"; then exit 1; fi
+    done
+    echo "BGP namespaces, veths, daemons and pathspaces cleaned"
+    exit "$rc"
+  '
+python3 scripts/tests/verify_iplab_bgp_path.py --check-run "$work/live"
+```
+
+The verifier checks all ten directional neighbor advertisements, both expected
+AS paths to each remote prefix, r2 as the router-ID tie-break winner, r3 as the
+LOCAL_PREF winner, and the split across r2 and r3 after applying MED. It checks
+the Linux forwarding table when enabling ECMP and after dropping an r4 link,
+then verifies reachability over the survivor and sends three pings for each of
+the eight ordered host pairs across the transit AS. The stock replay received
+three replies per pair and left no lab-owned interfaces or FRR processes.
+
+On the stock research image with FRR 8.4.4, Zebra can show both next hops
+after a link is restored while Linux still uses a stale group with just the
+survivor. The replay records both views before applying the opt-in workaround.
+If the Linux table still shows one next hop, the verifier temporarily shortens
+Zebra's nexthop group retention and toggles BGP multipath to rebuild the
+group. It then verifies both Linux next hops and restores the defaults.
+Omit `--allow-frr84-recovery` to require unassisted kernel recovery.

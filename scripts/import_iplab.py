@@ -8,6 +8,8 @@ import json
 from pathlib import Path
 import re
 import sys
+
+from import_iplab_bgp import bgp_config
 from contextlib import ExitStack
 
 
@@ -345,7 +347,7 @@ def convert_nodes(nodes):
         if kind == "router":
             protocols = node.get("protocols", [])
             timers = node.get("fast_timers", False)
-            if protocols not in ([], ["OSPF"]):
+            if protocols not in ([], ["OSPF"], ["BGP"]):
                 raise ValueError(f"router {name} uses unsupported dynamic routing protocols")
             if type(timers) is not bool or (timers and protocols != ["OSPF"]):
                 raise ValueError(f"router {name} uses unsupported fast_timers")
@@ -484,10 +486,13 @@ def convert(definition, name, asset_root, output_path):
         config, label = configs[name_router]
         protocol = node["protocols"][0].lower()
         filename = f"{name_router}.conf"
-        # A persistent Canvas seed already contains the authored timer configuration.
-        fast_timers = seeds is None and node.get("fast_timers", False)
-        sidecars[filename] = ospf_config(config, label, interfaces[name_router], families,
-                                        fast_timers)
+        if protocol == "ospf":
+            # A persistent Canvas seed already contains the authored timer configuration.
+            fast_timers = seeds is None and node.get("fast_timers", False)
+            sidecars[filename] = ospf_config(config, label, interfaces[name_router], families,
+                                            fast_timers)
+        else:
+            sidecars[filename] = bgp_config(config, label, interfaces[name_router], families)
         relative = Path(f"{output_path.name}.frr") / filename
         steps.append({"node": name_router, "frr": {"protocol": protocol, "config": str(relative)}})
 
