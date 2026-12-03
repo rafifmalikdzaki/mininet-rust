@@ -1,3 +1,5 @@
+mod frr;
+
 use mn_net::{Mininet, MininetOptions};
 use mn_topo::{Attrs, Topo};
 use serde::{Deserialize, Serialize};
@@ -53,8 +55,14 @@ struct Link {
     port_b: Option<i64>,
 }
 #[derive(Deserialize)]
+#[serde(untagged)]
+enum Step {
+    Command(CommandStep),
+    Frr(FrrStep),
+}
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Step {
+struct CommandStep {
     node: String,
     command: String,
     #[serde(default = "default_timeout")]
@@ -62,6 +70,38 @@ struct Step {
     #[serde(default)]
     retry_secs: u64,
     expect_stdout: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FrrStep {
+    node: String,
+    frr: frr::Setup,
+    #[serde(default = "default_timeout")]
+    timeout_secs: u64,
+}
+impl Step {
+    fn node(&self) -> &str {
+        match self {
+            Self::Command(step) => &step.node,
+            Self::Frr(step) => &step.node,
+        }
+    }
+
+    fn retry_secs(&self) -> u64 {
+        match self {
+            Self::Command(step) => step.retry_secs,
+            Self::Frr(_) => 0,
+        }
+    }
+
+    fn action(&self) -> StepAction<'_> {
+        match self {
+            Self::Command(step) => StepAction::Command {
+                command: &step.command,
+            },
+            Self::Frr(step) => StepAction::Frr { frr: &step.frr },
+        }
+    }
 }
 fn default_timeout() -> u64 {
     30
@@ -128,12 +168,30 @@ fn validate(s: &Scenario) -> Result<()> {
             *count += 1;
         }
     }
+    let mut frr_nodes = HashSet::new();
     for step in &s.steps {
-        if !nodes.contains_key(step.node.as_str())
-            || step.command.is_empty()
-            || step.timeout_secs == 0
-        {
-            return Err(format!("invalid step for node {}", step.node).into());
+        match step {
+            Step::Command(step)
+                if !nodes.contains_key(step.node.as_str())
+                    || step.command.is_empty()
+                    || step.timeout_secs == 0 =>
+            {
+                return Err(format!("invalid step for node {}", step.node).into());
+            }
+            Step::Frr(step) => {
+                if !matches!(nodes.get(step.node.as_str()), Some(Kind::Host)) {
+                    return Err(format!("FRR setup requires a host node: {}", step.node).into());
+                }
+                if step.timeout_secs == 0 {
+                    return Err(
+                        format!("FRR setup timeout must be positive on {}", step.node).into(),
+                    );
+                }
+                if !frr_nodes.insert(step.node.as_str()) {
+                    return Err(format!("duplicate FRR setup for node {}", step.node).into());
+                }
+            }
+            Step::Command(_) => {}
         }
     }
     Ok(())
@@ -201,10 +259,26 @@ fn event(dir: &Path, value: serde_json::Value) -> Result<()> {
 #[derive(Serialize)]
 struct StepResult<'a> {
     node: &'a str,
-    command: &'a str,
+    #[serde(flatten)]
+    action: StepAction<'a>,
     exit_code: Option<i32>,
     duration_ms: u128,
     attempt: u64,
+    success: bool,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum StepAction<'a> {
+    Command { command: &'a str },
+    Frr { frr: &'a frr::Setup },
+}
+
+#[derive(Default)]
+struct StepAttempt {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    exit_code: Option<i32>,
     success: bool,
 }
 
@@ -262,7 +336,9 @@ fn scope_interfaces(node: &str, raw: &[u8], key: &str) -> (Vec<u8>, bool) {
     }
 }
 
-fn sample(net: &Mininet, s: &Scenario, dir: &Path) -> Result<()> {
+type FrrRouters<'a> = HashMap<&'a str, frr::Router>;
+
+fn sample(net: &Mininet, s: &Scenario, dir: &Path, routers: &FrrRouters<'_>) -> Result<()> {
     let mut file = artifact_file(&dir.join("telemetry.jsonl"), true)?;
     for node in &s.nodes {
         let Some(n) = net.get(&node.name) else {
@@ -271,26 +347,32 @@ fn sample(net: &Mininet, s: &Scenario, dir: &Path) -> Result<()> {
         if n.node().in_namespace && n.node().pid().is_none() {
             continue;
         }
-        let pathspace = format!("mnr-{}-{}", s.name, node.name);
-        let base = Path::new("/var/run/frr").join(&pathspace);
+        let pathspace = frr::pathspace(&s.name, &node.name);
+        let base = Path::new(frr::RUNTIME_ROOT).join(&pathspace);
+        let has_daemon = |daemon| match routers.get(node.name.as_str()) {
+            Some(router) => router
+                .active_protocol()
+                .is_some_and(|p| p.daemon() == daemon),
+            None => base.join(format!("{daemon}.conf")).exists(),
+        };
         let mut probes = vec![
             ("ip_link", "ip -j -s link"),
             ("ip_addr", "ip -j address"),
             ("ip_route", "ip -j route show table all"),
         ];
-        if base.join("ospfd.conf").exists() {
+        if has_daemon("ospfd") {
             probes.extend([
                 ("ospf_neighbor", "show ip ospf neighbor"),
                 ("ospf_routes", "show ip ospf route"),
             ]);
         }
-        if base.join("isisd.conf").exists() {
+        if has_daemon("isisd") {
             probes.extend([
                 ("isis_neighbor", "show isis neighbor"),
                 ("isis_routes", "show isis route"),
             ]);
         }
-        if base.join("bgpd.conf").exists() {
+        if has_daemon("bgpd") {
             probes.extend([
                 ("bgp_summary", "show bgp summary"),
                 ("bgp_routes", "show bgp ipv4 unicast"),
@@ -344,32 +426,42 @@ fn sample(net: &Mininet, s: &Scenario, dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn capture_frr(s: &Scenario, dir: &Path) -> Result<()> {
+fn capture_frr(s: &Scenario, dir: &Path, routers: &FrrRouters<'_>) -> Result<()> {
     create_owned_dir(&dir.join("frr"))?;
     for node in &s.nodes {
-        let name = format!("mnr-{}-{}", s.name, node.name);
-        let source = Path::new("/var/run/frr").join(&name);
-        match fs::symlink_metadata(&source) {
-            Ok(metadata) if metadata.file_type().is_dir() => {}
-            Ok(_) => {
-                return Err(format!("FRR path is not a directory: {}", source.display()).into())
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error.into()),
-        }
+        let name = frr::pathspace(&s.name, &node.name);
+        let legacy_dir = Path::new(frr::RUNTIME_ROOT).join(&name);
+        let sources = match routers.get(node.name.as_str()) {
+            Some(router) => [router.config_dir(), router.runtime_dir()],
+            None => [Some(legacy_dir.as_path()), None],
+        };
         let destination = dir.join("frr").join(&name);
-        create_owned_dir(&destination)?;
-        for entry in fs::read_dir(source)? {
-            let entry = entry?;
-            if entry.file_type()?.is_file() {
-                let mut source = OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_NOFOLLOW)
-                    .open(entry.path())?;
-                let permissions = source.metadata()?.permissions();
-                let mut output = artifact_file(&destination.join(entry.file_name()), false)?;
-                std::io::copy(&mut source, &mut output)?;
-                output.set_permissions(permissions)?;
+        let mut created = false;
+        for source in sources.into_iter().flatten() {
+            match fs::symlink_metadata(source) {
+                Ok(metadata) if metadata.file_type().is_dir() => {}
+                Ok(_) => {
+                    return Err(format!("FRR path is not a directory: {}", source.display()).into())
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            }
+            if !created {
+                create_owned_dir(&destination)?;
+                created = true;
+            }
+            for entry in fs::read_dir(source)? {
+                let entry = entry?;
+                if entry.file_type()?.is_file() {
+                    let mut source = OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_NOFOLLOW)
+                        .open(entry.path())?;
+                    let permissions = source.metadata()?.permissions();
+                    let mut output = artifact_file(&destination.join(entry.file_name()), false)?;
+                    std::io::copy(&mut source, &mut output)?;
+                    output.set_permissions(permissions)?;
+                }
             }
         }
     }
@@ -384,7 +476,67 @@ impl Drop for Network {
     }
 }
 
-fn run(s: &Scenario, dir: &Path, hold_secs: u64) -> Result<()> {
+fn execute_step(net: &Mininet, step: &Step, routers: &mut FrrRouters<'_>) -> Result<StepAttempt> {
+    let node = net.get(step.node()).ok_or("node disappeared")?;
+    match step {
+        Step::Command(step) => {
+            let mut command = Command::new("timeout");
+            command
+                .arg("--kill-after=2s")
+                .arg(format!("{}s", step.timeout_secs));
+            if node.node().in_namespace {
+                command.arg("mnexec").arg("-a").arg(
+                    node.node()
+                        .pid()
+                        .ok_or("node has no namespace process")?
+                        .to_string(),
+                );
+            }
+            command.arg("/bin/sh").arg("-c").arg(&step.command);
+            let output = command.output()?;
+            let success = output.status.success()
+                && step.expect_stdout.as_ref().is_none_or(|expected| {
+                    String::from_utf8_lossy(&output.stdout).contains(expected)
+                });
+            Ok(StepAttempt {
+                stdout: output.stdout,
+                stderr: output.stderr,
+                exit_code: output.status.code(),
+                success,
+            })
+        }
+        Step::Frr(step) => {
+            let router = routers
+                .get_mut(step.node.as_str())
+                .ok_or("FRR router disappeared")?;
+            let result = node
+                .node()
+                .pid()
+                .ok_or_else(|| "node has no namespace process".into())
+                .and_then(|pid| router.start(pid, step.timeout_secs));
+            Ok(match result {
+                Ok(()) => StepAttempt {
+                    stdout: format!(
+                        "started zebra and {} in {}\n",
+                        step.frr.protocol.daemon(),
+                        router.pathspace
+                    )
+                    .into_bytes(),
+                    exit_code: Some(0),
+                    success: true,
+                    ..Default::default()
+                },
+                Err(error) => StepAttempt {
+                    stderr: format!("{error}\n").into_bytes(),
+                    exit_code: Some(1),
+                    ..Default::default()
+                },
+            })
+        }
+    }
+}
+
+fn run(s: &Scenario, dir: &Path, hold_secs: u64, mut routers: FrrRouters<'_>) -> Result<()> {
     let mut topo = Topo::new();
     for node in &s.nodes {
         match node.kind {
@@ -411,6 +563,14 @@ fn run(s: &Scenario, dir: &Path, hold_secs: u64) -> Result<()> {
         namespaces: Vec::new(),
     };
     let outcome = (|| -> Result<()> {
+        for step in &s.steps {
+            if let Step::Frr(step) = step {
+                routers
+                    .get_mut(step.node.as_str())
+                    .ok_or("FRR router disappeared")?
+                    .stage(&step.node, step.timeout_secs)?;
+            }
+        }
         let started = net.net.start();
         // Capture namespaces even on partial startup so cleanup covers failures.
         for node in &s.nodes {
@@ -425,42 +585,24 @@ fn run(s: &Scenario, dir: &Path, hold_secs: u64) -> Result<()> {
             }
         }
         started?;
-        sample(&net.net, s, dir)?;
+        sample(&net.net, s, dir, &routers)?;
         for (index, step) in s.steps.iter().enumerate() {
-            let deadline = Instant::now() + Duration::from_secs(step.retry_secs);
+            let deadline = Instant::now() + Duration::from_secs(step.retry_secs());
             let mut attempt = 0;
             loop {
                 if INTERRUPTED.load(Ordering::SeqCst) {
                     return Err("interrupted".into());
                 }
                 attempt += 1;
-                let node = net.net.get(&step.node).ok_or("node disappeared")?;
-                let mut command = Command::new("timeout");
-                command
-                    .arg("--kill-after=2s")
-                    .arg(format!("{}s", step.timeout_secs));
-                if node.node().in_namespace {
-                    command.arg("mnexec").arg("-a").arg(
-                        node.node()
-                            .pid()
-                            .ok_or("node has no namespace process")?
-                            .to_string(),
-                    );
-                }
-                command.arg("/bin/sh").arg("-c").arg(&step.command);
                 let start = Instant::now();
-                let output = command.output()?;
-                let success = output.status.success()
-                    && step.expect_stdout.as_ref().is_none_or(|expected| {
-                        String::from_utf8_lossy(&output.stdout).contains(expected)
-                    });
+                let output = execute_step(&net.net, step, &mut routers)?;
                 let result = StepResult {
-                    node: &step.node,
-                    command: &step.command,
-                    exit_code: output.status.code(),
+                    node: step.node(),
+                    action: step.action(),
+                    exit_code: output.exit_code,
                     duration_ms: start.elapsed().as_millis(),
                     attempt,
-                    success,
+                    success: output.success,
                 };
                 let prefix = dir
                     .join("steps")
@@ -476,15 +618,23 @@ fn run(s: &Scenario, dir: &Path, hold_secs: u64) -> Result<()> {
                 data["index"] = json!(index);
                 data["timestamp_ms"] = json!(timestamp());
                 event(dir, data)?;
-                sample(&net.net, s, dir)?;
-                if success {
+                if matches!(step, Step::Frr(_)) && !output.success {
+                    return Err(format!(
+                        "step {index} on {} failed: {}",
+                        step.node(),
+                        String::from_utf8_lossy(&output.stderr).trim_end()
+                    )
+                    .into());
+                }
+                sample(&net.net, s, dir, &routers)?;
+                if output.success {
                     break;
                 }
                 if Instant::now() >= deadline {
                     return Err(format!(
                         "step {index} on {} failed (exit {:?})",
-                        step.node,
-                        output.status.code()
+                        step.node(),
+                        output.exit_code
                     )
                     .into());
                 }
@@ -501,15 +651,34 @@ fn run(s: &Scenario, dir: &Path, hold_secs: u64) -> Result<()> {
             std::thread::sleep(
                 Duration::from_secs(1).min(until.saturating_duration_since(Instant::now())),
             );
-            sample(&net.net, s, dir)?;
+            sample(&net.net, s, dir, &routers)?;
         }
         if INTERRUPTED.load(Ordering::SeqCst) {
             return Err("interrupted".into());
         }
         Ok(())
     })();
-    let captured = capture_frr(s, dir);
+    let mut frr_errors = Vec::new();
+    for router in routers.values_mut() {
+        if let Err(error) = router.stop() {
+            frr_errors.push(error.to_string());
+        }
+    }
+    let captured = capture_frr(s, dir, &routers);
+    for router in routers.values_mut() {
+        if let Err(error) = router.cleanup() {
+            frr_errors.push(error.to_string());
+        }
+    }
     let stopped = net.stop();
+    let stopped = if frr_errors.is_empty() {
+        stopped
+    } else {
+        if let Err(error) = stopped {
+            frr_errors.push(error.to_string());
+        }
+        Err(frr_errors.join("; ").into())
+    };
     match (outcome, captured, stopped) {
         (Err(e), captured, stopped) => Err(format!(
             "{e}; capture: {}; cleanup: {}",
@@ -593,6 +762,20 @@ fn real_main() -> Result<()> {
     let input = fs::read(&args[1])?;
     let scenario: Scenario = serde_json::from_slice(&input)?;
     validate(&scenario)?;
+    let mut routers = FrrRouters::new();
+    for step in &scenario.steps {
+        if let Step::Frr(step) = step {
+            routers.insert(
+                &step.node,
+                frr::Router::new(
+                    &scenario.name,
+                    &step.node,
+                    parent_dir(Path::new(&args[1])),
+                    &step.frr,
+                )?,
+            );
+        }
+    }
     let dir = Path::new(&args[2]);
     create_owned_dir(dir)?;
     create_owned_dir(&dir.join("steps"))?;
@@ -606,7 +789,7 @@ fn real_main() -> Result<()> {
         dir,
         json!({"event":"start", "timestamp_ms":timestamp(), "scenario":scenario.name}),
     )?;
-    let result = run(&scenario, dir, hold_secs);
+    let result = run(&scenario, dir, hold_secs, routers);
     event(
         dir,
         json!({"event":"finish", "timestamp_ms":timestamp(), "success":result.is_ok(), "error":result.as_ref().err().map(|e| e.to_string())}),
@@ -622,6 +805,81 @@ mod tests {
     fn accepts_arbitrary_host_switch_topology() {
         let s: Scenario = serde_json::from_str(r#"{"name":"test","nodes":[{"name":"r1","kind":"host"},{"name":"s1","kind":"switch"}],"links":[{"a":"r1","b":"s1"}],"steps":[{"node":"r1","command":"true"}]}"#).unwrap();
         assert!(validate(&s).is_ok());
+    }
+
+    #[test]
+    fn accepts_d02_preset_and_its_relative_configs() {
+        let scenario: Scenario =
+            serde_json::from_str(include_str!("../scenarios/ospf-multi-area.json")).unwrap();
+        validate(&scenario).unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("scenarios");
+        let routers: Vec<_> = scenario
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::Frr(step) => {
+                    Some(frr::Router::new(&scenario.name, &step.node, &source, &step.frr).unwrap())
+                }
+                Step::Command(_) => None,
+            })
+            .collect();
+        assert_eq!(routers.len(), 6);
+    }
+
+    #[test]
+    fn typed_setup_does_not_accept_command_fields_or_other_protocols() {
+        for step in [
+            r#"{"node":"r1","frr":{"protocol":"ospf","config":"r1.conf"},"command":"true"}"#,
+            r#"{"node":"r1","frr":{"protocol":"ospf","config":"r1.conf"},"retry_secs":3}"#,
+            r#"{"node":"r1","frr":{"protocol":"ospf","config":"r1.conf"},"expect_stdout":"Full"}"#,
+            r#"{"node":"r1","frr":{"protocol":"ospf","config":"r1.conf","pathspace":"custom"}}"#,
+            r#"{"node":"r1","frr":{"protocol":"isis","config":"r1.conf"}}"#,
+        ] {
+            assert!(serde_json::from_str::<Step>(step).is_err(), "{step}");
+        }
+    }
+
+    #[test]
+    fn validates_frr_host_uniqueness_and_timeout() {
+        let step = json!({"node":"r1", "frr":{"protocol":"bgp", "config":"r1.conf"}});
+        let mut input = json!({
+            "name":"demo",
+            "nodes":[{"name":"r1","kind":"host"},{"name":"s1","kind":"switch"}],
+            "links":[],
+            "steps":[step]
+        });
+        assert!(validate(&serde_json::from_value(input.clone()).unwrap()).is_ok());
+
+        input["steps"] = json!([step, step]);
+        assert!(validate(&serde_json::from_value(input.clone()).unwrap()).is_err());
+
+        input["steps"] = json!([step]);
+        input["steps"][0]["node"] = json!("s1");
+        assert!(validate(&serde_json::from_value(input.clone()).unwrap()).is_err());
+
+        input["steps"][0]["node"] = json!("r1");
+        input["steps"][0]["timeout_secs"] = json!(0);
+        assert!(validate(&serde_json::from_value(input).unwrap()).is_err());
+    }
+
+    #[test]
+    fn command_result_preserves_flat_command_field() {
+        let step: Step = serde_json::from_value(json!({"node":"r1", "command":"true"})).unwrap();
+        let result = StepResult {
+            node: step.node(),
+            action: step.action(),
+            exit_code: Some(0),
+            duration_ms: 3,
+            attempt: 1,
+            success: true,
+        };
+        assert_eq!(
+            serde_json::to_value(&result).unwrap(),
+            json!({
+                "node":"r1", "command":"true", "exit_code":0, "duration_ms":3,
+                "attempt":1, "success":true
+            })
+        );
     }
 
     #[test]

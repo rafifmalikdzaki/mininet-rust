@@ -44,6 +44,7 @@ Choose a file under `/scenarios/` in the container:
 | `clos-l2-ovs.json` | Redundant leaf-spine OVS fabric with STP |
 | `ring-isis.json` | Six-router ring with chords, IS-IS, ECMP, and a link cut |
 | `clos-ebgp.json` | L3 leaf/spine eBGP, ECMP, and an uplink failure |
+| `ospf-multi-area.json` | Reduced D02 with areas 0, 1 and 2, inter-area routes and bidirectional client reachability |
 | `vrf-lite.json` | Two PEs, two tenants, overlapping prefixes, VRF isolation |
 | `multi-tenant.json` | Three sites and three isolated tenants using overlapping addresses |
 | `multi-tenant-fault.json` | Multi-tenant topology with trunk failure and recovery |
@@ -64,9 +65,25 @@ designs and benchmarks.
 
 JSON object: `name`, optional `switch`, `nodes`, `links`, and `steps`. Nodes have `name` (1–9 ASCII letters, digits or underscores) and `kind` (`host` or `switch`). Links have endpoint names `a`, `b` and optional integer `port_a`, `port_b`. Host port numbering starts at 0, switch numbering at 1; interface names are `<node>-eth<port>` and must fit the kernel's 15-character limit, so a nine-character node name cannot use a three-digit port. Ports can be explicit; omitted ports use Mininet's allocation order. Duplicate names and ports, missing endpoints, self-links, and unknown fields are rejected.
 
-The scenario name must be 1–64 ASCII letters, digits, underscores or hyphens. Built-in routing presets use FRR pathspaces named `mnr-<scenario>-<node>` under `/var/run/frr`; name your daemon config files `ospfd.conf`, `isisd.conf`, or `bgpd.conf` there to enable the corresponding protocol probes.
+The scenario name must be 1–64 ASCII letters, digits, underscores or hyphens. FRR pathspaces are named `mnr-<scenario>-<node>`. For routing presets that start FRR through shell commands, the runner discovers daemon config files named `ospfd.conf`, `isisd.conf`, or `bgpd.conf` in the runtime pathspace under `/var/run/frr`.
 
-Each step has `node`, `command`, optional `timeout_secs` (default 30), optional `retry_secs` (default 0), and optional `expect_stdout` (literal substring). The command is passed to `/bin/sh -c`; for hosts it runs in the node's network namespace, while switch commands run in the container namespace. Zero exit status and, if specified, the stdout match are required. An unsuccessful step is retried until the retry window expires, with one-second intervals; each attempt is bounded by the timeout. A timeout is a failure. Commands share the container filesystem, so use distinct per-router paths for FRR configuration, PID files and zebra/VTY sockets. Redirect daemon output when starting background processes, so they do not keep capture pipes open. FRR and other namespace processes are terminated during teardown; graceful handling of SIGINT and SIGTERM is attempted. SIGKILL, host failure, or container-engine failure cannot be handled by the runner; `--rm` disposes of the container when it exits.
+A command step has `node`, `command`, optional `timeout_secs` (default 30), optional `retry_secs` (default 0), and optional `expect_stdout` (literal substring). The command is passed to `/bin/sh -c`; for hosts it runs in the node's network namespace, while switch commands run in the container namespace. Zero exit status and, if specified, the stdout match are required. An unsuccessful step is retried until the retry window expires, with one-second intervals; each attempt is bounded by the timeout. A timeout is a failure. Commands share the container filesystem, so use distinct per-router paths for FRR configuration, PID files and zebra/VTY sockets. Redirect daemon output when starting background processes, so they do not keep capture pipes open. FRR and other namespace processes are terminated during teardown; graceful handling of SIGINT and SIGTERM is attempted. SIGKILL, host failure, or container-engine failure cannot be handled by the runner; `--rm` disposes of the container when it exits.
+
+An FRR setup step starts Zebra and one routing daemon on a host node. Place it after the commands that configure that router's interfaces and forwarding.
+
+```json
+{"node":"r1","frr":{"protocol":"ospf","config":"frr/ospf-multi-area/cr1.conf"}}
+```
+
+Use `ospf` or `bgp` as the protocol. The daemon-specific configuration must contain the matching `router ospf` or `router bgp` statement. The path is relative to the scenario JSON directory. Mount that directory when running a custom typed scenario so its config files are available. The runner checks all typed configs for readability and syntax before starting the scenario, then stages them under `/etc/frr/mnr-<scenario>-<node>/`. Each host accepts one FRR setup step, with a single attempt and optional `timeout_secs` (default 30). A successful setup means both daemons started and their sockets are ready. Use subsequent command steps to check protocol convergence.
+
+The runner owns the typed daemons and their config and runtime pathspaces. It stops the daemons on teardown, copies their logs and configs into `frr/<pathspace>/`, then removes the pathspaces, including after a detected partial start. To run the reduced D02 preset in rootless Podman without OVS, use the runner directly:
+
+```sh
+podman run --rm --init --privileged --network none \
+  --entrypoint /usr/local/bin/experiment-runner -v "$PWD/runs:/runs" \
+  mininet-research /scenarios/ospf-multi-area.json /runs/d02-001
+```
 
 ## Results
 
@@ -83,6 +100,6 @@ docker build -f example/Dockerfile -t mininet-research \
 
 For a native run, `EXPERIMENT_SOURCE_REVISION` and `EXPERIMENT_SOURCE_DIRTY` supply the same optional fields. Record the actual source context used to build the image, including uncommitted changes; the revision alone cannot identify dirty content.
 
-The runner exits nonzero on invalid scenarios, failed commands, startup or teardown errors. It records a copy of the input in `scenario.json`, append-only lifecycle and per-attempt events in `events.jsonl` (also emitted to stdout), and `steps/NNNN-attempt-MMMM.stdout`, `.stderr`, and `.json` for every attempt. Step indices start at zero and attempt numbers at one; both have at least four digits. Step JSON includes node, command, exit code (`null` when signalled), duration in milliseconds, attempt number, and success. Events contain `timestamp_ms` as Unix epoch milliseconds; `start` includes the scenario name, `step` includes the step index and result, and `finish` includes success and any error. Preserve the complete run directory to reproduce and analyze an experiment. A missing `finish` indicates abrupt interruption or an output failure, not success.
+The runner exits nonzero on invalid scenarios, failed commands, startup or teardown errors. It records a copy of the input in `scenario.json`, append-only lifecycle and per-attempt events in `events.jsonl` (also emitted to stdout), and `steps/NNNN-attempt-MMMM.stdout`, `.stderr`, and `.json` for every attempt. Step indices start at zero and attempt numbers at one; both have at least four digits. Step JSON includes node, the `command` or `frr` settings, exit code (`null` when a command was signalled), duration in milliseconds, attempt number, and success. FRR setup uses exit code 1 for an orchestration failure and records the error in the step's stderr. Events contain `timestamp_ms` as Unix epoch milliseconds; `start` includes the scenario name, `step` includes the step index and result, and `finish` includes success and any error. Preserve the complete run directory to reproduce and analyze an experiment. A missing `finish` indicates abrupt interruption or an output failure, not success.
 
 `telemetry.jsonl` contains timestamped per-node command samples: `timestamp_ms`, `node`, `probe`, `command`, `stdout_scope`, `exit_code`, `stdout`, and `stderr`. Host probes run inside the host's network namespace and are recorded raw (`stdout_scope: "raw"`). Switches share the container namespace, so their JSON IP probes are narrowed to the sampled switch's bridge and `<node>-eth*` interfaces (`stdout_scope: "node"`); records without the scoping field (for example blackhole routes) are retained, and non-JSON output falls back to raw. Recognized FRR pathspaces add neighbor and protocol-route probes. A failed probe emits a `telemetry_error` event and retains its output; a probe failure is visible but does not itself fail a scenario. Raw files in each recognized FRR pathspace (including configs and logs) are copied to `frr/` before network teardown. For historical log collection, configure FRR `log file` directives; stdout redirection alone does not capture daemonized logging.
