@@ -505,9 +505,11 @@ for the rootless command.
 
 **Purpose.** Scale, path diversity, and ECMP under a regular high-radix graph.
 
-Start with a 4×4 torus of router-hosts (or bridge switches) and one server per
-router; then 6×6. The built-in `torus,4,4,1` model can be used for a plan-only
-or switch-based variant; a routing variant uses router `host` nodes.
+The routed variant uses a torus of router-hosts with one server per router.
+`scripts/generate_torus.py` generates the graph, port assignments, and
+per-router OSPF configurations for both sizes. The D09 walkthrough in
+`example/README.md` covers the 4×4 rootless run and the 6×6 plan-only preview.
+The built-in `torus,4,4,1` topology models a switch-based variant.
 
 | Item | Plan |
 |---|---|
@@ -517,8 +519,10 @@ or switch-based variant; a routing variant uses router `host` nodes.
 | Tests | all server pairs, path count, single/double link failure, start/stop time |
 | Metrics | wall time, RSS, artifact size, convergence attempts, leak count |
 
-**Acceptance.** 16-node fabric starts and passes all pairs; one-link failure
-does not partition; 36-node run stays within a documented time/disk budget.
+**Acceptance.** The 16-router fabric starts and passes all 240 directional
+server probes both before and after one fabric link cut. The 36-router
+preview validates the generated graph and config references. A live
+36-router run and a time/disk budget are follow-ups.
 
 **Feasibility.** Medium–large. Name/interface limits and kernel resource limits
 must be checked; use generated configuration.
