@@ -12,6 +12,7 @@ SCENARIO_MAP
 TOPOLOGY_DESIGNS
 REAL_SWITCHES_ROOTLESS
 ROUTING_WORKFLOW
+IPLAB_COMPATIBILITY
 IMPLEMENTATION_REPORT
 RESEARCH_PLANS
 ```
@@ -25,6 +26,7 @@ RESEARCH_PLANS
 | Design a complex topology, routing scheme, or tenant layout | [Topology design catalogue](TOPOLOGY_DESIGNS.md) |
 | Run real OVS switches rootless and see the evidence | [Real switches and rootless](REAL_SWITCHES_ROOTLESS.md) |
 | Run the latest routing and tenancy scenarios | [Routing research workflow](ROUTING_WORKFLOW.md) |
+| Port Mininet-IPLab lab definitions and examples | [IPLab compatibility map](IPLAB_COMPATIBILITY.md) |
 | Read the consolidated implementation record | [Implementation report](IMPLEMENTATION_REPORT.md) |
 | Plan the next experiment or a longer programme | [Research plans](RESEARCH_PLANS.md) |
 | Run the workbench | `example/README.md` and `example/tui/README.md` |
