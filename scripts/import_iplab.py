@@ -414,6 +414,7 @@ def validate_next_hop(family, gateway, interfaces, label):
             candidates.append(device)
     if len(candidates) != 1 or gateway.is_multicast or gateway.is_unspecified:
         raise ValueError(f"{label}: next hop {gateway} needs one unambiguous connected interface")
+    return candidates[0]
 
 
 def configure_node(node, interfaces, families):
@@ -479,9 +480,12 @@ def convert(definition, name, asset_root, output_path):
         if not node.get("protocols", []):
             routes = []
             for family, prefix, gateway in static_routes(config, label, families):
-                validate_next_hop(family, gateway, interfaces[name_router], label)
-                routes.append({"network": str(prefix.network_address), "prefix_len": prefix.prefixlen,
-                               "next_hop": str(gateway)})
+                device = validate_next_hop(family, gateway, interfaces[name_router], label)
+                route = {"network": str(prefix.network_address), "prefix_len": prefix.prefixlen,
+                         "next_hop": str(gateway)}
+                if family == 6 and gateway.is_link_local:
+                    route["interface"] = device
+                routes.append(route)
             steps.append({"node": name_router, "frr": {"protocol": "static", "routes": routes}})
             continue
         if output_path is None:
