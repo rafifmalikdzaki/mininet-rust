@@ -45,6 +45,7 @@ Choose a file under `/scenarios/` in the container:
 | `dual-home-ovs.json` | Active-backup bond across two OVS ports |
 | `clos-l2-ovs.json` | Redundant leaf-spine OVS fabric with STP |
 | `ring-isis.json` | Six-router ring with chords, IS-IS, ECMP, and a link cut |
+| `ring-isis-netem.json` | D07 ring with typed egress delay and loss, alternate-path reachability, and restoration |
 | `clos-ebgp.json` | L3 leaf/spine eBGP, ECMP, and an uplink failure |
 | `ospf-multi-area.json` | Reduced D02 with areas 0, 1 and 2, inter-area routes and bidirectional client reachability |
 | `vrf-lite.json` | Two PEs, two tenants, overlapping prefixes, VRF isolation |
@@ -87,6 +88,17 @@ podman run --rm --init --privileged --network none \
   mininet-research /scenarios/ospf-multi-area.json /runs/d02-001
 ```
 
+A netem step applies or clears an egress impairment on one topology link endpoint in the specified node's network namespace. Use a topology interface name such as `r1-eth0`.
+
+```json
+{"node":"r1","netem":{"action":"apply","interface":"r1-eth0","delay_ms":20,"loss_percent":100}}
+{"node":"r1","netem":{"action":"clear","interface":"r1-eth0"}}
+```
+
+Apply requires at least one of `delay_ms` (nonnegative integer milliseconds) or `loss_percent` (number from 0 to 100). Each action runs once. The runner reserves netem handle `a0:` on an interface from successful apply until clear, and checks for an existing explicit root qdisc before applying. Clear requires a prior successful apply on the same interface. The runner removes outstanding impairments before network teardown, including after a failed step or graceful interruption. Each automatic clear emits a `netem_cleanup` event with its removal result or error. To impair both directions, apply a step at each endpoint.
+
+The D07 netem preset captures a 20 ms delay and kernel qdisc readback, then applies 100% egress loss without lowering the link. It first checks loss of traffic bound to the impaired egress. It then applies 100% egress loss at the peer so that neither router receives IS-IS hellos over that link. It retries the alternate-path and loopback reachability checks for up to 75 seconds to allow for the adjacency hold timers. After clearing both qdiscs, it checks their absence, direct reachability, and return to the primary path.
+
 Steps may also have a unique `id` of 1–64 ASCII letters, digits, underscores or hyphens. The optional `capture` object names a host `node`, one of its linked interfaces (`interface`), and the IDs of two steps in execution order (`start_step` and `end_step`). The runner waits for tcpdump before the first start-step attempt and stops it after the successful end-step attempt or on failure or interruption. The `clos-ebgp` preset captures ICMP on `lf1-eth2` across the baseline, failover and recovery pings while the scenario takes `lf1-eth0` down and brings it back up.
 
 ## Results
@@ -104,7 +116,7 @@ docker build -f example/Dockerfile -t mininet-research \
 
 For a native run, `EXPERIMENT_SOURCE_REVISION` and `EXPERIMENT_SOURCE_DIRTY` supply the same optional fields. Record the actual source context used to build the image, including uncommitted changes; the revision alone cannot identify dirty content.
 
-The runner exits nonzero on invalid scenarios, failed commands, startup or teardown errors. It records a copy of the input in `scenario.json`, append-only lifecycle and per-attempt events in `events.jsonl` (also emitted to stdout), and `steps/NNNN-attempt-MMMM.stdout`, `.stderr`, and `.json` for every attempt. Step indices start at zero and attempt numbers at one. Step JSON includes node, the `command` or `frr` settings, exit code (`null` when a command is signalled), duration in milliseconds, attempt number, success, and `step_id` if configured. FRR setup records an orchestration failure with exit code 1 and the error in the step's stderr. `started_at_ms` and `ended_at_ms` bound the step invocation in Unix epoch milliseconds. Event `timestamp_ms` uses the same clock. The `start` event includes the scenario name, `step` includes the step index and result, and `finish` includes success and any error. Preserve the complete run directory to reproduce and analyze an experiment. A missing `finish` indicates abrupt interruption or an output failure, not success.
+The runner exits nonzero on invalid scenarios, failed steps, startup or teardown errors. It records a copy of the input in `scenario.json`, append-only lifecycle and per-attempt events in `events.jsonl` (also emitted to stdout), and `steps/NNNN-attempt-MMMM.stdout`, `.stderr`, and `.json` for every attempt. Step indices start at zero and attempt numbers at one. Step JSON includes node, the `command`, `frr`, or `netem` settings, exit code (`null` when a command is signalled), duration in milliseconds, attempt number, success, and `step_id` if configured. Typed steps record an orchestration failure with exit code 1 and the error in the step's stderr. `started_at_ms` and `ended_at_ms` bound the step invocation in Unix epoch milliseconds. Event `timestamp_ms` uses the same clock. The `start` event includes the scenario name, `step` includes the step index and result, and `finish` includes success and any error. Preserve the complete run directory to reproduce and analyze an experiment. A missing `finish` indicates abrupt interruption or an output failure, not success.
 
 Configured capture produces `capture.pcap` and `capture.stderr` in the run directory. Tcpdump captures at most 4,096 packets with a 128-byte snap length (589,848 bytes at most for a classic PCAP) and a 240-second watchdog. An early capture exit fails the run. The `capture_ready` and `capture_stopped` events mark capture readiness and process exit, respectively. Read the recorded packets as an unprivileged user with `tcpdump -nn -tt -r /path/to/run/capture.pcap`.
 
