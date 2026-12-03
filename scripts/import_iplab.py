@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Inspect IPLab v3 Canvas definitions and convert static labs for experiment-runner."""
+"""Inspect IPLab v3 Canvas definitions and convert supported labs for experiment-runner."""
 
 import argparse
 from collections import Counter
@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import re
 import sys
+from contextlib import ExitStack
 
 
 ADDRESS_FAMILIES = {"ipv4": (4,), "ipv6": (6,), "dual": (4, 6)}
@@ -28,6 +29,7 @@ CANVAS_FIELDS = {
 COMMON_NODE_FIELDS = {"id", "name", "type", "startup"}
 NODE_FIELDS = {
     "host": COMMON_NODE_FIELDS | {"ipv4_gateway", "ipv6_gateway"},
+    "switch": COMMON_NODE_FIELDS,
     "router": COMMON_NODE_FIELDS | {"protocols", "fast_timers", "frr_config"},
 }
 END_FIELDS = {"node_id", "interface_id", "port", "ipv4", "ipv6"}
@@ -201,6 +203,90 @@ def static_routes(config, label, families):
         yield family, str(prefix), gateway
 
 
+def ospf_area(value, location):
+    if re.fullmatch(r"[0-9]{1,10}", value) and int(value) <= 0xFFFFFFFF:
+        return ipaddress.IPv4Address(int(value))
+    return parse_ip(value, 4, location, ipaddress.ip_address)
+
+
+def ospf_config(config, label, interfaces, families, fast_timers):
+    """Validate the supported OSPFv2 FRR seed grammar before staging a daemon file."""
+    if 4 not in families:
+        raise ValueError(f"{label}: OSPF requires IPv4")
+    devices = {name: addresses[4] for name, addresses in interfaces.items() if 4 in addresses}
+    section = None
+    router_id = None
+    networks = {}
+    output = []
+    for line_number, raw in enumerate(config.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("!"):
+            continue
+        location = f"{label}:{line_number}"
+        words = line.split()
+        match words:
+            case ["interface", device]:
+                if device not in devices:
+                    raise ValueError(f"{location}: OSPF interface {device!r} needs an IPv4 topology port")
+                section = "interface"
+            case ["router", "ospf"]:
+                if "router ospf" in output:
+                    raise ValueError(f"{location}: duplicate router ospf stanza")
+                section = "router"
+            case ["line", "vty"] | ["exit"] | ["end"]:
+                section = None
+            case _ if section is None and FRR_HEADER.fullmatch(line):
+                pass
+            case ["description", *_] if section == "interface" and re.fullmatch(
+                    r"description [A-Za-z0-9 ()_./:-]+", line):
+                pass
+            case ["ip", "ospf", "network", mode] if (
+                    section == "interface" and mode in {"broadcast", "point-to-point"}):
+                pass
+            case ["ip", "ospf", setting, number] if section == "interface" and setting in {
+                    "hello-interval", "dead-interval", "priority"}:
+                minimum, maximum = (0, 255) if setting == "priority" else (1, 65535)
+                if not re.fullmatch(r"[0-9]{1,5}", number) or not minimum <= int(number) <= maximum:
+                    raise ValueError(f"{location}: invalid OSPF {setting} {number!r}")
+            case ["ospf", "router-id", address] if section == "router":
+                if router_id is not None:
+                    raise ValueError(f"{location}: duplicate OSPF router-id")
+                router_id = parse_ip(address, 4, location, ipaddress.ip_address)
+                if router_id.is_unspecified or router_id.is_multicast:
+                    raise ValueError(f"{location}: invalid OSPF router-id {router_id}")
+            case ["network", prefix, "area", area] if section == "router":
+                network = parse_ip(prefix, 4, location, ipaddress.ip_network)
+                if not any(address.ip in network for address in devices.values()):
+                    raise ValueError(f"{location}: OSPF network {prefix} matches no IPv4 topology port")
+                area_id = ospf_area(area, location)
+                if network in networks and networks[network] != area_id:
+                    raise ValueError(f"{location}: conflicting areas for OSPF network {prefix}")
+                networks[network] = area_id
+            case ["area", area, "range", prefix] if section == "router":
+                ospf_area(area, location)
+                parse_ip(prefix, 4, location, ipaddress.ip_network)
+            case ["passive-interface", device] if section == "router":
+                if device not in devices:
+                    raise ValueError(f"{location}: OSPF passive interface {device!r} needs an IPv4 topology port")
+            case _:
+                raise ValueError(f"{location}: unsupported OSPF configuration line {line!r}")
+        indent = " " if section in {"interface", "router"} and words[0] not in {
+            "interface", "router"} else ""
+        output.append(indent + (line if words[0] == "description" else " ".join(words)))
+    if router_id is None or not networks:
+        raise ValueError(f"{label}: OSPF seed requires a router-id and at least one topology network")
+    if fast_timers:
+        defaults = []
+        for device in devices:
+            defaults.extend([f"interface {device}", " ip ospf hello-interval 1",
+                             " ip ospf dead-interval 3", "exit", "!"])
+        # IPLab applies its defaults first, so a seed's explicit settings take precedence.
+        index = next(index for index, line in enumerate(output)
+                     if line.startswith(("interface ", "router ospf")))
+        output[index:index] = defaults
+    return "\n".join(output) + "\n"
+
+
 def seed_directory(definition, asset_root):
     if "seeds" not in definition:
         return None
@@ -247,7 +333,7 @@ def convert_nodes(nodes):
         name = node.get("name")
         kind = node.get("type")
         if not isinstance(kind, str) or kind not in NODE_FIELDS:
-            raise ValueError(f"node {node_id!r} has unsupported type {kind!r}; use host or router")
+            raise ValueError(f"node {node_id!r} has unsupported type {kind!r}; use host, router or switch")
         if not isinstance(name, str) or not NODE_NAME.fullmatch(name):
             raise ValueError(f"node {node_id!r} needs a runner-compatible name: a letter followed "
                              "by up to eight ASCII letters, digits or underscores")
@@ -256,9 +342,13 @@ def convert_nodes(nodes):
         reject_extra(node, NODE_FIELDS[kind], f"{kind} {name}")
         if node.get("startup", []) != []:
             raise ValueError(f"node {name} uses unsupported startup commands")
-        if kind == "router" and (node.get("protocols", []) != []
-                                 or node.get("fast_timers", False) is not False):
-            raise ValueError(f"router {name} uses unsupported dynamic routing protocols or timers")
+        if kind == "router":
+            protocols = node.get("protocols", [])
+            timers = node.get("fast_timers", False)
+            if protocols not in ([], ["OSPF"]):
+                raise ValueError(f"router {name} uses unsupported dynamic routing protocols")
+            if type(timers) is not bool or (timers and protocols != ["OSPF"]):
+                raise ValueError(f"router {name} uses unsupported fast_timers")
         by_id[node_id] = node
         names.add(name.lower())
     if not by_id:
@@ -286,8 +376,9 @@ def convert_links(links, nodes, families):
                 raise ValueError(f"{label} has an invalid interface_id")
             name = nodes[node_id]["name"]
             port = end.get("port")
-            if type(port) is not int or not 0 <= port <= 255:
-                raise ValueError(f"{label} requires an explicit integer port from 0 to 255")
+            first_port = 1 if nodes[node_id]["type"] == "switch" else 0
+            if type(port) is not int or not first_port <= port <= 255:
+                raise ValueError(f"{label} requires an explicit integer port from {first_port} to 255")
             device = f"{name}-eth{port}"
             if len(device) > 15 or device in interfaces[name]:
                 raise ValueError(f"{label} has an overlong or duplicate interface name {device}")
@@ -303,6 +394,8 @@ def convert_links(links, nodes, families):
                 if family not in families:
                     raise ValueError(f"{label_ip} conflicts with address_family")
                 addresses[family] = parse_ip(value, family, label_ip, ipaddress.ip_interface)
+            if addresses and nodes[node_id]["type"] == "switch":
+                raise ValueError(f"{label} gives a plain switch port an IP address")
             interfaces[name][device] = addresses
             converted.update({side: name, f"port_{side}": port})
         if converted["a"] == converted["b"]:
@@ -322,7 +415,7 @@ def route_command(family, prefix, gateway, interfaces, label):
     return f"ip -{family} route add {prefix} via {gateway} dev {candidates[0]} proto static"
 
 
-def configure_node(node, interfaces, families, seeds):
+def configure_node(node, interfaces, families, configs):
     name = node["name"]
     commands = ["set -e", "ip link set lo up"]
     for device, addresses in interfaces.items():
@@ -337,9 +430,10 @@ def configure_node(node, interfaces, families, seeds):
             commands.append("sysctl -qw net.ipv4.ip_forward=1")
         if 6 in families:
             commands.append("sysctl -qw net.ipv6.conf.all.forwarding=1")
-        config, label = router_config(node, seeds)
-        for family, prefix, gateway in static_routes(config, label, families):
-            commands.append(route_command(family, prefix, gateway, interfaces, label))
+        if not node.get("protocols", []):
+            config, label = configs[name]
+            for family, prefix, gateway in static_routes(config, label, families):
+                commands.append(route_command(family, prefix, gateway, interfaces, label))
     else:
         for family in (4, 6):
             field = f"ipv{family}_gateway"
@@ -361,7 +455,7 @@ def configure_node(node, interfaces, families, seeds):
     return {"node": name, "command": "; ".join(commands)}
 
 
-def convert(definition, name, asset_root):
+def convert(definition, name, asset_root, output_path):
     if not SCENARIO_NAME.fullmatch(name):
         raise ValueError("invalid runner scenario name; use --name with 1–64 ASCII "
                          "letters, digits, underscores or hyphens")
@@ -376,14 +470,55 @@ def convert(definition, name, asset_root):
     nodes = convert_nodes(topology["nodes"])
     links, interfaces = convert_links(topology["links"], nodes, families)
     seeds = seed_directory(definition, asset_root)
-    return {
+    routers = [node for node in nodes.values() if node["type"] == "router"]
+    configs = {node["name"]: router_config(node, seeds) for node in routers}
+    steps = [configure_node(node, interfaces[node["name"]], families, configs)
+             for node in nodes.values() if node["type"] != "switch"]
+    sidecars = {}
+    for node in routers:
+        if not node.get("protocols", []):
+            continue
+        if output_path is None:
+            raise ValueError("managed FRR conversion requires --output for the config sidecars")
+        name_router = node["name"]
+        config, label = configs[name_router]
+        protocol = node["protocols"][0].lower()
+        filename = f"{name_router}.conf"
+        # A persistent Canvas seed already contains the authored timer configuration.
+        fast_timers = seeds is None and node.get("fast_timers", False)
+        sidecars[filename] = ospf_config(config, label, interfaces[name_router], families,
+                                        fast_timers)
+        relative = Path(f"{output_path.name}.frr") / filename
+        steps.append({"node": name_router, "frr": {"protocol": protocol, "config": str(relative)}})
+
+    scenario = {
         "name": name,
         "ipv6_telemetry": 6 in families,
-        "nodes": [{"name": node["name"], "kind": "host"} for node in nodes.values()],
-        "links": links,
-        "steps": [configure_node(node, interfaces[node["name"]], families, seeds)
+        "nodes": [{"name": node["name"], "kind": "switch" if node["type"] == "switch" else "host"}
                   for node in nodes.values()],
+        "links": links,
+        "steps": steps,
     }
+    if any(node["type"] == "switch" for node in nodes.values()):
+        scenario["switch"] = "lxbr"
+    return scenario, sidecars
+
+
+def write_conversion(output_path, output, sidecars):
+    with ExitStack() as rollback:
+        if sidecars:
+            directory = output_path.parent / f"{output_path.name}.frr"
+            directory.mkdir()
+            rollback.callback(directory.rmdir)
+            for filename, config in sidecars.items():
+                path = directory / filename
+                with path.open("x", encoding="utf-8") as destination:
+                    rollback.callback(path.unlink)
+                    destination.write(config)
+        with output_path.open("x", encoding="utf-8") as destination:
+            rollback.callback(output_path.unlink)
+            destination.write(output)
+        rollback.pop_all()
 
 
 def main():
@@ -391,13 +526,14 @@ def main():
     subparsers = parser.add_subparsers(dest="action", required=True)
     inspector = subparsers.add_parser("inspect", help="report Canvas topology and prerequisites")
     inspector.add_argument("--catalog", type=Path, help="optional IPLab examples/labs.json")
-    converter = subparsers.add_parser("convert", help="emit a static experiment-runner scenario")
+    converter = subparsers.add_parser("convert", help="emit a native experiment-runner scenario")
     converter.add_argument("--asset-root", type=Path, help="checkout root for shipped FRR seeds")
     converter.add_argument("--name", help="runner scenario name (defaults to example identifier)")
     for command in (inspector, converter):
         command.add_argument("definition", type=Path, help="IPLab v3 Canvas definition JSON")
         command.add_argument("-o", "--output", type=Path, help="new JSON file (defaults to stdout)")
     args = parser.parse_args()
+    sidecars = {}
     try:
         definition = read_canvas(args.definition)
         example = example_id(definition, args.definition)
@@ -405,15 +541,14 @@ def main():
             result = inspect(definition, example, args.catalog)
         else:
             name = args.name if args.name is not None else example
-            result = convert(definition, name, args.asset_root)
+            result, sidecars = convert(definition, name, args.asset_root, args.output)
         output = json.dumps(result, indent=2) + "\n"
         if args.output is None:
             print(output, end="")
         else:
-            with args.output.open("x", encoding="utf-8") as destination:
-                destination.write(output)
+            write_conversion(args.output, output, sidecars)
         if args.action == "convert" and definition["persistent_config"]:
-            print("warning: IPLab persistent_config seeds the initial static routes. "
+            print("warning: IPLab persistent_config seeds the initial routing configuration. "
                   "Interactive FRR config persistence is outside this conversion.",
                   file=sys.stderr)
     except (OSError, RuntimeError, ValueError) as error:

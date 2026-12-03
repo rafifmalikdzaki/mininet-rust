@@ -186,6 +186,78 @@ class ImportIplabTest(unittest.TestCase):
                 targets[target][field] = value
                 self.reject(message)
 
+    def setup_ospf(self):
+        self.canvas["address_family"] = "ipv4"
+        host, router = self.canvas["topology"]["nodes"]
+        host["ipv6_gateway"] = ""
+        router.update(protocols=["OSPF"], fast_timers=True, frr_config=(
+            "interface r1-eth2\n ip ospf hello-interval 2\nexit\n"
+            "router ospf\n ospf router-id 1.1.1.1\n"
+            " network 192.0.2.0/24 area 0.0.0.1\n"
+            " area 1 range 192.0.2.0/24\n passive-interface r1-eth2\nexit\n"
+        ))
+        self.canvas["topology"]["nodes"].append({"id": "switch-id", "name": "s1", "type": "switch"})
+        switch, router_end = self.canvas["topology"]["links"][0]["ends"]
+        switch.update(node_id="switch-id", port=1, ipv4="", ipv6="")
+        router_end["ipv6"] = ""
+        self.canvas["topology"]["links"].append({"id": "client-link", "ends": [
+            {"node_id": "host-id", "interface_id": "if-000000000003",
+             "port": 7, "ipv4": "192.0.2.2/24", "ipv6": ""},
+            {"node_id": "switch-id", "interface_id": "if-000000000004",
+             "port": 2, "ipv4": "", "ipv6": ""},
+        ]})
+        return router
+
+    def test_ospf_writes_native_setup_with_switch_ports_and_seed_precedence(self):
+        self.setup_ospf()
+        self.reject("requires --output")
+        output = self.root / "ospf.json"
+        run = self.invoke("convert", "-o", output)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        scenario = json.loads(output.read_text())
+        self.assertEqual(scenario["switch"], "lxbr")
+        self.assertEqual(scenario["nodes"][-1], {"name": "s1", "kind": "switch"})
+        self.assertEqual(scenario["links"][0], {"a": "s1", "port_a": 1, "b": "r1", "port_b": 2})
+        self.assertEqual([step["node"] for step in scenario["steps"]], ["h1", "r1", "r1"])
+        setup = scenario["steps"][-1]["frr"]
+        self.assertEqual(setup, {"protocol": "ospf", "config": "ospf.json.frr/r1.conf"})
+        config = (self.root / setup["config"]).read_text()
+        self.assertLess(config.index("hello-interval 1"), config.index("hello-interval 2"))
+        self.assertIn("ip ospf dead-interval 3", config)
+        self.assertIn("area 1 range 192.0.2.0/24", config)
+        self.assertIn("passive-interface r1-eth2", config)
+
+    def test_managed_conversion_rolls_back_sidecars_when_scenario_exists(self):
+        self.setup_ospf()
+        output = self.root / "ospf.json"
+        output.write_text("existing scenario")
+        self.reject("File exists", "-o", output)
+        self.assertEqual(output.read_text(), "existing scenario")
+        self.assertFalse((self.root / "ospf.json.frr").exists())
+
+    def test_rejects_ospf_lines_without_valid_topology_references(self):
+        router = self.setup_ospf()
+        original = router["frr_config"]
+        output = self.root / "ospf.json"
+        for before, after, message in (
+            ("interface r1-eth2", "interface r1-eth7", "needs an IPv4 topology port"),
+            ("192.0.2.0/24 area", "198.51.100.0/24 area", "matches no IPv4 topology port"),
+            ("ip ospf hello-interval 2", "ip ospf hello-interval 0", "invalid OSPF hello-interval"),
+            ("ospf router-id 1.1.1.1", "include /tmp/router.conf", "unsupported OSPF configuration"),
+        ):
+            with self.subTest(after=after):
+                router["frr_config"] = original.replace(before, after)
+                self.reject(message, "-o", output)
+                self.assertFalse(output.exists())
+
+    def test_rejects_routed_or_zero_numbered_plain_switch_ports(self):
+        self.setup_ospf()
+        switch = self.canvas["topology"]["links"][0]["ends"][0]
+        switch["ipv4"] = "192.0.2.5/24"
+        self.reject("plain switch port an IP address")
+        switch.update(ipv4="", port=0)
+        self.reject("explicit integer port from 1 to 255")
+
     def test_inspect_reports_unsupported_kinds_features_and_catalog_assets(self):
         node = self.canvas["topology"]["nodes"][0]
         node.update(type="container", image="alpine:3", startup=["true"])
