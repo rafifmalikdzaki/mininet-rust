@@ -52,11 +52,18 @@ def doctor(upstream, image):
     require(output("git", "-C", upstream, "rev-parse", PIN + "^{commit}") == PIN,
             "missing pinned IPLab source")
     image_id = output("podman", "image", "inspect", "--format", "{{.Id}}", image)
+    # A stock image built before staticd support also validates the native OSPF sample.
+    static = {"name": "verify-static", "nodes": [{"name": "r1", "kind": "host"}],
+              "links": [], "steps": [{"node": "r1", "frr": {"protocol": "static", "routes": []}}]}
     result = output("podman", "run", "--pull=never", "--rm", "--network", "none",
                     "--entrypoint", "sh", image_id, "-ec",
-                    "command -v traceroute >/dev/null; dpkg-query -W frr; "
-                    "experiment-runner --validate /scenarios/ospf.json")
-    return {"upstream": PIN, "checkout": output("git", "rev-parse", "HEAD"),
+                    'command -v traceroute >/dev/null; dpkg-query -W frr; '
+                    'experiment-runner --validate /scenarios/ospf.json; '
+                    'printf "%s" "$1" >/tmp/static.json; experiment-runner --validate /tmp/static.json',
+                    "doctor", json.dumps(static))
+    env = json.loads(output("podman", "image", "inspect", "--format", "{{json .Config.Env}}", image_id))
+    revisions = dict(item.split("=", 1) for item in env if item.startswith("EXPERIMENT_SOURCE_"))
+    return {"upstream": PIN, "checkout": output("git", "rev-parse", "HEAD"), "image_source": revisions,
             "working_tree": output("git", "status", "--short"), "image": image_id,
             "rootless": True, "native_validation": result}
 
@@ -181,13 +188,21 @@ def replay(folder, lab, assisted, image):
             subprocess.run(["podman", "rm", "-f", name], check=True)
         elif exists != 1:
             raise RuntimeError(f"cannot verify removal of {name}")
-    check = 0
-    if lab in {"bgp-path-lab", "static-lab"} and (artifacts / "live/events.jsonl").is_file():
+    cleanup = "Cleanup verified" in (run / "runner.stdout").read_text().splitlines()
+    event_file = artifacts / "live/events.jsonl"
+    steps = json.loads((plan / "proof.json").read_text())["steps"]
+    events = [json.loads(line) for line in event_file.read_text().splitlines()] if event_file.exists() else []
+    successful = {e["index"] for e in events if e.get("event") == "step" and e.get("success")}
+    complete = (bool(events) and events[-1].get("event") == "finish" and events[-1].get("success")
+                and successful == set(range(len(steps))))
+    check = None
+    if lab in {"bgp-path-lab", "static-lab"}:
         options = ["--traceroute"] if lab == "bgp-path-lab" else []
         check = record(run, "assertions", [*helper, "--check-run", artifacts / "live", *options])
-    cleanup = "Cleanup verified" in (run / "runner.stdout").read_text().splitlines()
-    return {"status": "passed" if rc == check == 0 and cleanup else "failed",
-            "runner_exit": rc, "assertions_exit": check, "cleanup_verified": cleanup}
+    passed = rc == 0 and complete and cleanup and check in (0, None)
+    return {"status": "passed" if passed else "failed", "runner_exit": rc,
+            "expected_steps": len(steps), "successful_steps": len(successful),
+            "complete_events": bool(complete), "assertions_exit": check, "cleanup_verified": cleanup}
 
 
 def main():
@@ -241,4 +256,7 @@ def main():
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        sys.exit(f"IPLab verification failed: {error}")

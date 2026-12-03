@@ -31,7 +31,7 @@ Rebuild after a runner or image change. Use a clean checkout to attribute an ima
 "$verify" doctor --upstream "$iplab" --image "$image"
 ```
 
-This checks rootless mode, resolves the pinned commit and image ID, checks traceroute and the FRR package, and validates the packaged OSPF scenario. A successful doctor exits zero. It does not create an emulated network.
+This checks rootless mode, resolves the pinned commit and image ID, checks traceroute and the FRR package, and validates the packaged OSPF scenario and a staticd configuration. A runner predating managed static routes fails this check. A successful doctor exits zero. It does not create an emulated network.
 
 ## Drive
 
