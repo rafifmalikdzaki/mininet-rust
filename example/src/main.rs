@@ -1,3 +1,5 @@
+mod capture;
+
 use mn_net::{Mininet, MininetOptions};
 use mn_topo::{Attrs, Topo};
 use serde::{Deserialize, Serialize};
@@ -25,6 +27,7 @@ struct Scenario {
     nodes: Vec<Node>,
     links: Vec<Link>,
     steps: Vec<Step>,
+    capture: Option<capture::Config>,
     /// `--switch` spec used for `switch` nodes. The default is a real OVS
     /// switch in standalone mode: it forwards without a controller, which is
     /// what the research runner's `controller: None` requires. Use `lxbr`
@@ -55,6 +58,7 @@ struct Link {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Step {
+    id: Option<String>,
     node: String,
     command: String,
     #[serde(default = "default_timeout")]
@@ -128,12 +132,44 @@ fn validate(s: &Scenario) -> Result<()> {
             *count += 1;
         }
     }
-    for step in &s.steps {
+    let mut step_ids = HashMap::new();
+    for (index, step) in s.steps.iter().enumerate() {
         if !nodes.contains_key(step.node.as_str())
             || step.command.is_empty()
             || step.timeout_secs == 0
         {
             return Err(format!("invalid step for node {}", step.node).into());
+        }
+        if let Some(id) = &step.id {
+            if id.is_empty()
+                || id.len() > 64
+                || !id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+                || step_ids.insert(id.as_str(), index).is_some()
+            {
+                return Err(format!("invalid or duplicate step ID {id:?}").into());
+            }
+        }
+    }
+    if let Some(config) = &s.capture {
+        if !matches!(nodes.get(config.node.as_str()), Some(Kind::Host))
+            || !ports.iter().any(|(node, port)| {
+                *node == config.node && config.interface == format!("{node}-eth{port}")
+            })
+        {
+            return Err(format!(
+                "capture interface {} is not a linked interface on host {}",
+                config.interface, config.node
+            )
+            .into());
+        }
+        let start = step_ids.get(config.start_step.as_str());
+        let end = step_ids.get(config.end_step.as_str());
+        if !matches!((start, end), (Some(start), Some(end)) if start <= end) {
+            return Err(
+                "capture start_step and end_step must name steps in execution order".into(),
+            );
         }
     }
     Ok(())
@@ -194,16 +230,27 @@ fn event(dir: &Path, value: serde_json::Value) -> Result<()> {
     let line = serde_json::to_string(&value)?;
     let mut file = artifact_file(&dir.join("events.jsonl"), true)?;
     writeln!(file, "{line}")?;
-    println!("{line}");
+    writeln!(std::io::stdout(), "{line}")?;
+    Ok(())
+}
+
+fn check_interrupted() -> Result<()> {
+    if INTERRUPTED.load(Ordering::SeqCst) {
+        return Err("interrupted".into());
+    }
     Ok(())
 }
 
 #[derive(Serialize)]
 struct StepResult<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    step_id: Option<&'a str>,
     node: &'a str,
     command: &'a str,
     exit_code: Option<i32>,
     duration_ms: u128,
+    started_at_ms: u128,
+    ended_at_ms: u128,
     attempt: u64,
     success: bool,
 }
@@ -297,6 +344,7 @@ fn sample(net: &Mininet, s: &Scenario, dir: &Path) -> Result<()> {
             ]);
         }
         for (probe, query) in probes {
+            check_interrupted()?;
             let mut cmd = Command::new("timeout");
             cmd.args(["--kill-after=1s", "5s"]);
             if n.node().in_namespace {
@@ -410,6 +458,7 @@ fn run(s: &Scenario, dir: &Path, hold_secs: u64) -> Result<()> {
         net: Mininet::new(options)?,
         namespaces: Vec::new(),
     };
+    let mut packet_capture = None;
     let outcome = (|| -> Result<()> {
         let started = net.net.start();
         // Capture namespaces even on partial startup so cleanup covers failures.
@@ -427,12 +476,23 @@ fn run(s: &Scenario, dir: &Path, hold_secs: u64) -> Result<()> {
         started?;
         sample(&net.net, s, dir)?;
         for (index, step) in s.steps.iter().enumerate() {
+            check_interrupted()?;
+            if let Some(config) = s
+                .capture
+                .as_ref()
+                .filter(|config| step.id.as_deref() == Some(config.start_step.as_str()))
+            {
+                let pid = net
+                    .net
+                    .get(&config.node)
+                    .and_then(|node| node.node().pid())
+                    .ok_or("capture host has no namespace process")?;
+                packet_capture = Some(capture::Capture::start(config, pid, dir)?);
+            }
             let deadline = Instant::now() + Duration::from_secs(step.retry_secs);
             let mut attempt = 0;
             loop {
-                if INTERRUPTED.load(Ordering::SeqCst) {
-                    return Err("interrupted".into());
-                }
+                check_interrupted()?;
                 attempt += 1;
                 let node = net.net.get(&step.node).ok_or("node disappeared")?;
                 let mut command = Command::new("timeout");
@@ -449,16 +509,22 @@ fn run(s: &Scenario, dir: &Path, hold_secs: u64) -> Result<()> {
                 }
                 command.arg("/bin/sh").arg("-c").arg(&step.command);
                 let start = Instant::now();
+                let started_at_ms = timestamp();
                 let output = command.output()?;
+                let ended_at_ms = timestamp();
+                let duration_ms = start.elapsed().as_millis();
                 let success = output.status.success()
                     && step.expect_stdout.as_ref().is_none_or(|expected| {
                         String::from_utf8_lossy(&output.stdout).contains(expected)
                     });
                 let result = StepResult {
+                    step_id: step.id.as_deref(),
                     node: &step.node,
                     command: &step.command,
                     exit_code: output.status.code(),
-                    duration_ms: start.elapsed().as_millis(),
+                    duration_ms,
+                    started_at_ms,
+                    ended_at_ms,
                     attempt,
                     success,
                 };
@@ -476,6 +542,16 @@ fn run(s: &Scenario, dir: &Path, hold_secs: u64) -> Result<()> {
                 data["index"] = json!(index);
                 data["timestamp_ms"] = json!(timestamp());
                 event(dir, data)?;
+                if success {
+                    if let Some(active) = packet_capture
+                        .as_mut()
+                        .filter(|active| step.id.as_deref() == Some(active.end_step()))
+                    {
+                        active.stop()?;
+                        packet_capture = None;
+                    }
+                }
+                check_interrupted()?;
                 sample(&net.net, s, dir)?;
                 if success {
                     break;
@@ -495,29 +571,26 @@ fn run(s: &Scenario, dir: &Path, hold_secs: u64) -> Result<()> {
         }
         let until = Instant::now() + Duration::from_secs(hold_secs);
         while Instant::now() < until {
-            if INTERRUPTED.load(Ordering::SeqCst) {
-                return Err("interrupted".into());
-            }
+            check_interrupted()?;
             std::thread::sleep(
                 Duration::from_secs(1).min(until.saturating_duration_since(Instant::now())),
             );
             sample(&net.net, s, dir)?;
         }
-        if INTERRUPTED.load(Ordering::SeqCst) {
-            return Err("interrupted".into());
-        }
-        Ok(())
+        check_interrupted()
     })();
+    let packet_stopped = packet_capture.map_or(Ok(()), |mut active| active.stop());
     let captured = capture_frr(s, dir);
     let stopped = net.stop();
-    match (outcome, captured, stopped) {
-        (Err(e), captured, stopped) => Err(format!(
-            "{e}; capture: {}; cleanup: {}",
+    match (outcome, packet_stopped, captured, stopped) {
+        (Err(e), packet_stopped, captured, stopped) => Err(format!(
+            "{e}; packet capture: {}; FRR capture: {}; cleanup: {}",
+            packet_stopped.err().map_or("ok".into(), |e| e.to_string()),
             captured.err().map_or("ok".into(), |e| e.to_string()),
             stopped.err().map_or("ok".into(), |e| e.to_string())
         )
         .into()),
-        (_, Err(e), _) | (_, _, Err(e)) => Err(e),
+        (_, Err(e), _, _) | (_, _, Err(e), _) | (_, _, _, Err(e)) => Err(e),
         _ => Ok(()),
     }
 }
@@ -660,6 +733,76 @@ mod tests {
     fn accepts_interface_name_at_kernel_limit() {
         let s: Scenario = serde_json::from_str(r#"{"name":"test","nodes":[{"name":"abcdefgh","kind":"host"},{"name":"r2","kind":"host"}],"links":[{"a":"abcdefgh","b":"r2","port_a":999}],"steps":[]}"#).unwrap();
         assert!(validate(&s).is_ok());
+    }
+
+    #[test]
+    fn clos_capture_spans_the_ping_and_uplink_steps() {
+        let s: Scenario =
+            serde_json::from_str(include_str!("../scenarios/clos-ebgp.json")).unwrap();
+        validate(&s).unwrap();
+        let capture = s.capture.unwrap();
+        assert_eq!(
+            (capture.node.as_str(), capture.interface.as_str()),
+            ("lf1", "lf1-eth2")
+        );
+        let steps: Vec<_> = s
+            .steps
+            .iter()
+            .filter_map(|step| step.id.as_deref().map(|id| (id, step.command.as_str())))
+            .collect();
+        assert_eq!(
+            steps,
+            [
+                (capture.start_step.as_str(), "ping -c 1 -W 2 10.10.2.2"),
+                ("uplink-down", "ip link set dev lf1-eth0 down"),
+                ("failover-ping", "ping -c 1 -W 2 10.10.2.2"),
+                ("uplink-up", "ip link set dev lf1-eth0 up"),
+                (capture.end_step.as_str(), "ping -c 1 -W 2 10.10.2.2"),
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_capture_on_an_unlinked_interface_or_with_invalid_step_ids() {
+        let fixture = include_str!("../scenarios/clos-ebgp.json");
+        for (field, replacement, error) in [
+            (
+                r#""interface": "lf1-eth2""#,
+                r#""interface": "lf1-eth3""#,
+                "not a linked interface",
+            ),
+            (
+                r#""end_step": "recovery-ping""#,
+                r#""end_step": "missing""#,
+                "execution order",
+            ),
+            (
+                r#""id": "recovery-ping""#,
+                r#""id": "baseline-ping""#,
+                "duplicate step ID",
+            ),
+        ] {
+            let modified = fixture.replace(field, replacement);
+            assert_ne!(modified, fixture);
+            let s: Scenario = serde_json::from_str(&modified).unwrap();
+            let message = validate(&s).unwrap_err().to_string();
+            assert!(message.contains(error), "{message}");
+        }
+
+        let reversed = fixture
+            .replace(
+                r#""end_step": "recovery-ping""#,
+                r#""end_step": "baseline-ping""#,
+            )
+            .replace(
+                r#""start_step": "baseline-ping""#,
+                r#""start_step": "uplink-up""#,
+            );
+        let s: Scenario = serde_json::from_str(&reversed).unwrap();
+        assert!(validate(&s)
+            .unwrap_err()
+            .to_string()
+            .contains("execution order"));
     }
 
     #[test]
