@@ -92,9 +92,10 @@ podman run --rm --init --privileged --network none \
 The scenario waits for four Full OSPF neighbors on `r00` and records the
 kernel route towards `s01`. It probes all 240 directional server pairs,
 cuts the east fabric link at `r00`, then checks for three Full neighbors and
-the new route via the west interface. It repeats all 240 probes. Look for
-`before` and `after` per-pair results and the two route checks in the step
-stdout files. Use the 6×6 plan for a count and configuration preview.
+the new route via one of the surviving fabric interfaces. It repeats all 240
+probes. Look for `before` and `after` per-pair results and the two route
+checks in the step stdout files. Use the 6×6 plan for a count and configuration
+preview.
 
 The broader validation report, scenario complexity map, research plans, and
 real-switch/rootless evidence live under `docs/research/` (built into the

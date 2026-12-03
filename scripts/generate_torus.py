@@ -41,7 +41,7 @@ def ospf_config(node, router_id, addresses):
     return "\n".join([*lines, "!", ""])
 
 
-def readiness(name, expected_neighbors, route_interface):
+def readiness(name, expected_neighbors, route_ports):
     return {
         "node": "r00",
         "command": (
@@ -51,7 +51,8 @@ def readiness(name, expected_neighbors, route_interface):
             f"""printf '%s\\n' "$neighbors" | awk '$3 ~ /^Full\\// {{n++}} END {{exit n != {expected_neighbors}}}'; """
             "route=$(ip -4 route get 10.1.1.2); "
             """printf '%s\\n' "$route"; """
-            f"""printf '%s\\n' "$route" | grep -F ' dev {route_interface} '"""
+            f"""printf '%s\\n' "$route" | grep -Eq ' dev r00-eth{route_ports} '; """
+            "ip -4 route show exact 10.1.1.0/30"
         ),
         "timeout_secs": 5,
         "retry_secs": 30,
@@ -121,13 +122,13 @@ def generate(side, output):
     for router in routers:
         steps.append({"node": router, "frr": {"protocol": "ospf", "config": f"frr/{router}.conf"}})
 
-    steps.append(readiness(name, 4, "r00-eth1"))
+    steps.append(readiness(name, 4, "1"))
     steps.extend(probes("before", servers, address))
     steps.append({
         "node": "r00",
         "command": "set -e; ip link set r00-eth1 down; ip -o link show dev r00-eth1",
     })
-    steps.append(readiness(name, 3, "r00-eth2"))
+    steps.append(readiness(name, 3, "[234]"))
     steps.extend(probes("after", servers, address))
 
     scenario = {"name": name, "nodes": nodes, "links": links, "steps": steps}
