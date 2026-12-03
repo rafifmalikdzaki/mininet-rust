@@ -33,18 +33,18 @@ a benchmark, and a report.
 
 | Design | Status | Next action |
 |---|---|---|
-| D01 Clos L3 eBGP | **implemented (reduced)** — `clos-ebgp` (2 spines, 2 leaves, 2 servers, ECMP, uplink cut) | expand to 4 leaves/8 servers and leaf failure |
-| D02 three-tier hierarchy | planned | core/agg/access, OSPF areas, VLAN access/trunk |
-| D03 VRF-lite tenancy | **implemented (reduced)** — `vrf-lite` (2 PEs, 2 tenants) | expand to 4 tenants, shared-service leak, OVS trunks |
+| D01 Clos L3 eBGP | **implemented (reduced)** — `clos-ebgp` (2 spines, 2 leaves, 2 servers, ECMP, uplink cut and PCAP) | expand to 4 leaves/8 servers and leaf failure |
+| D02 three-tier hierarchy | **implemented (reduced)** — managed FRR and OSPF areas 0, 1, and 2 | add VLAN access, summaries, and dual-homed aggregation |
+| D03 VRF-lite tenancy | **implemented (reduced)** — two tenants, isolation, and a reversible shared DNS route leak | expand to 4 tenants and add OVS trunks |
 | D04 multi-site VLAN | **implemented** (OVS) | add independent per-tenant fault and restore tests |
 | D05 VXLAN overlay | planned | two-VTEP kernel VXLAN smoke, then tenant overlay |
 | D06 dual-homed links | **partial** — active-backup implemented | OVS LACP experiment; document reference platform |
-| D07 ring/chords | **implemented** — `ring-isis` | add two-link partition and convergence timing |
+| D07 ring/chords | **implemented** — `ring-isis` and `ring-isis-netem` | add two-link partition and expand convergence measurements |
 | D08 hub-spoke BGP | **implemented (reduced)** — `bgp-withdraw` (2 spokes, default-only exports, prefix withdrawal and restoration) | add third spoke, server hosts, link failure and rejected-prefix checks |
-| D09 torus scale | planned | generator + 16/36-router runs, leak and timing budget |
+| D09 torus scale | **implemented (4×4)** — generator, live 16-router cut, and a 36-router preview | run the 6×6 fabric and establish leak and timing budgets |
 | D10 service chain | planned | firewall/NAT tenant policy matrix |
-| D11 IPv6 anycast | reduced preset | Dual-stack eBGP, IPv6 anycast failover and route probes |
-| D12 chaos | **partial** — timeouts, nonzero exits, trunk failure | signals, daemon kill, repeated start/stop, leak checks |
+| D11 IPv6 anycast | **implemented (reduced)** — dual-stack eBGP, anycast failover and recovery, IPv6 route probes | expand to the full design and compare OSPFv3 |
+| D12 chaos | **partial** — timeouts, nonzero exits, trunk failure, managed FRR startup failure, and fixture cleanup under loss or signal | expand signal, daemon kill, repeated start/stop, and leak checks |
 
 ## Workstreams
 
@@ -63,15 +63,17 @@ a benchmark, and a report.
 
 ### P1 — Routing and complex topologies
 
-1. **D07 ring IS-IS** — implemented as `ring-isis`; add two-link partition and
-   convergence timing.
+1. **D07 ring IS-IS** — use `ring-isis` for link cuts and `ring-isis-netem`
+   for silent link loss. Add two-link partition and repeat timing samples.
 2. **D01 Clos eBGP** — implemented as `clos-ebgp` with 2 leaves/2 servers; expand
    to 4 leaves/8 servers and add leaf failure.
 3. **D08 hub-spoke BGP** — `bgp-withdraw` checks default-only route export and
    withdrawal with both sessions up. Expand to three spokes and test link failures
    and rejected announcements.
-4. **D02 three-tier OSPF** — areas, summaries, dual-homed aggregation.
-5. **D09 torus** — generated 4×4 then 6×6 fabric; scale and leak tests.
+4. **D02 three-tier OSPF** — the reduced preset covers areas 0, 1, and 2.
+   Add access VLANs, summaries, and dual-homed aggregation.
+5. **D09 torus** — the generator validates 4×4 and 6×6 plans. The 4×4
+   fabric passed the reachability matrix before and after a cut. Run 6×6 next.
 
 **Acceptance for each:** all positive pairs pass, failure blast radius matches
 the design, convergence attempts stay within a documented bound, artifacts
@@ -81,7 +83,8 @@ complete, teardown leaves no namespaces/veths/FRR processes.
 
 1. **D03 VRF-lite** — reduced version implemented as `vrf-lite`; expand to four
    tenants and add the 48-pair cross-tenant matrix.
-2. **Shared-service leak** — deliberate route leak into all VRFs, then revert.
+2. **Shared-service leak** — the DNS preset verifies the leak and rollback for
+   two VRFs. Extend the same checks to the expanded topology.
 3. **D10 service chain** — tenant-aware firewall allow/deny matrix and NAT.
 4. **Tenant scale** — 10 tenants, artifact-size and runtime budget.
 
@@ -101,7 +104,8 @@ matrix can detect a misconfiguration, and per-VRF evidence is retained.
 ### P4 — Observability and evidence
 
 1. Add switch-specific telemetry: OVS port counters, STP state, VLAN/FDB.
-2. Correlate fault timestamps with FRR neighbor and route events.
+2. Extend the Clos PCAP and command timestamp pilot to correlate faults with
+   FRR neighbor and route events.
 3. Verify Alloy→Loki ingestion for OVS runs, including restart/rescan.
 4. Add a machine-readable `summary.json` with matrices and convergence times.
 5. Monitor OVS run directories at 100 MB+ without unbounded memory.
@@ -197,5 +201,6 @@ $ grep "$USER" /etc/subuid /etc/subgid                 # mappings present
 - `docs/research/SCENARIO_MAP.md` — complexity ladder.
 - `docs/research/RESEARCH_PLANS.md` — ten research programmes.
 - `docs/research/REAL_SWITCHES_ROOTLESS.md` — current OVS/rootless evidence.
+- `docs/research/ROUTING_WORKFLOW.md` — routing and tenancy runbook with the combined validation snapshot.
 - `example/README.md` — runner, scenario schema, presets.
 - `docs/testing.rst` — test tiers and validation snapshot.

@@ -1,5 +1,5 @@
 mnr-tui — the live graph TUI
-===========================
+============================
 
 Inspired by how `OMO (omo.dev) <https://omo.dev/>`_ renders agent workflows as
 live dependency graphs, ``mnr-tui`` renders the emulated network as a graph:
