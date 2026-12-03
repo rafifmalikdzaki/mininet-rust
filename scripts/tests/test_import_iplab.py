@@ -88,15 +88,17 @@ class ImportIplabTest(unittest.TestCase):
             {"a": "h1", "port_a": 7, "b": "r1", "port_b": 2},
         ])
         self.assertTrue(actual["ipv6_telemetry"])
-        host, router = (step["command"] for step in actual["steps"])
+        host, router = (step["command"] for step in actual["steps"] if "command" in step)
         self.assertIn("ip -4 address flush dev h1-eth7", host)
         self.assertIn("ip -6 address add 2001:db8::2/64 dev h1-eth7 nodad", host)
         self.assertIn("ip -4 route add default via 192.0.2.1 dev h1-eth7", host)
         self.assertIn("ip -6 route add default via 2001:db8::1 dev h1-eth7", host)
         self.assertIn("net.ipv4.ip_forward=1", router)
         self.assertIn("net.ipv6.conf.all.forwarding=1", router)
-        self.assertIn("ip -4 route add 198.51.100.0/24 via 192.0.2.2 dev r1-eth2", router)
-        self.assertIn("ip -6 route add 2001:db8:2::/64 via 2001:db8::2 dev r1-eth2", router)
+        self.assertEqual(actual["steps"][2], {"node": "r1", "frr": {"protocol": "static", "routes": [
+            {"network": "198.51.100.0", "prefix_len": 24, "next_hop": "192.0.2.2"},
+            {"network": "2001:db8:2::", "prefix_len": 64, "next_hop": "2001:db8::2"},
+        ]}})
 
     def test_seeded_and_inline_routes_produce_the_same_scenario(self):
         inline = self.result("convert")
@@ -137,7 +139,8 @@ class ImportIplabTest(unittest.TestCase):
                 result = self.result("convert")
                 self.assertEqual(result["ipv6_telemetry"], family == 6)
                 router_command = result["steps"][1]["command"]
-                self.assertIn(f"ip -{family} route add", router_command)
+                routes = result["steps"][2]["frr"]["routes"]
+                self.assertEqual(len(routes), 1)
                 self.assertNotIn(f"net.ipv{other}.", router_command)
 
     def test_both_endpoint_address_fields_are_required(self):

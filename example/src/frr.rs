@@ -2,6 +2,7 @@ use crate::{Result, INTERRUPTED};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::net::IpAddr;
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -18,6 +19,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(25);
 pub(crate) enum Protocol {
     Ospf,
     Bgp,
+    Static,
 }
 
 impl Protocol {
@@ -25,36 +27,72 @@ impl Protocol {
         match self {
             Self::Ospf => "ospfd",
             Self::Bgp => "bgpd",
-        }
-    }
-
-    fn router_command(self) -> &'static str {
-        match self {
-            Self::Ospf => "ospf",
-            Self::Bgp => "bgp",
+            Self::Static => "staticd",
         }
     }
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Setup {
-    pub(crate) protocol: Protocol,
-    pub(crate) config: PathBuf,
+pub(crate) struct StaticRoute {
+    network: IpAddr,
+    prefix_len: u8,
+    next_hop: IpAddr,
+}
+
+impl StaticRoute {
+    fn frr_line(&self) -> Result<String> {
+        let (protocol, max_len, host_bits) = match self.network {
+            IpAddr::V4(ip) => ("ip", 32, u32::from(ip).trailing_zeros()),
+            IpAddr::V6(ip) => ("ipv6", 128, u128::from(ip).trailing_zeros()),
+        };
+        if self.prefix_len > max_len
+            || u32::from(max_len - self.prefix_len) > host_bits
+            || self.network.is_ipv4() != self.next_hop.is_ipv4()
+            || self.next_hop.is_unspecified()
+            || self.next_hop.is_multicast()
+        {
+            return Err("invalid static FRR route prefix or next hop".into());
+        }
+        Ok(format!(
+            "{protocol} route {}/{} {}\n",
+            self.network, self.prefix_len, self.next_hop
+        ))
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "protocol", rename_all = "lowercase", deny_unknown_fields)]
+pub(crate) enum Setup {
+    Ospf { config: PathBuf },
+    Bgp { config: PathBuf },
+    Static { routes: Vec<StaticRoute> },
 }
 
 impl Setup {
+    pub(crate) fn protocol(&self) -> Protocol {
+        match self {
+            Self::Ospf { .. } => Protocol::Ospf,
+            Self::Bgp { .. } => Protocol::Bgp,
+            Self::Static { .. } => Protocol::Static,
+        }
+    }
+
     fn read_config(&self, scenario_dir: &Path) -> Result<String> {
-        if self.config.as_os_str().is_empty()
-            || self
-                .config
+        let (path, protocol) = match self {
+            Self::Ospf { config } => (config, "ospf"),
+            Self::Bgp { config } => (config, "bgp"),
+            Self::Static { routes } => return routes.iter().map(StaticRoute::frr_line).collect(),
+        };
+        if path.as_os_str().is_empty()
+            || path
                 .components()
                 .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
         {
             return Err("FRR config must be a relative path inside the scenario directory".into());
         }
         let root = scenario_dir.canonicalize()?;
-        let source = root.join(&self.config).canonicalize()?;
+        let source = root.join(path).canonicalize()?;
         if !source.starts_with(&root) {
             return Err("FRR config resolves outside the scenario directory".into());
         }
@@ -67,7 +105,6 @@ impl Setup {
         }
         let mut config = String::new();
         file.read_to_string(&mut config)?;
-        let protocol = self.protocol.router_command();
         if !config.lines().any(|line| {
             let mut words = line.split_ascii_whitespace();
             words.next() == Some("router") && words.next() == Some(protocol)
@@ -99,15 +136,17 @@ impl Router {
         scenario_dir: &Path,
         setup: &Setup,
     ) -> Result<Self> {
-        let config = setup.read_config(scenario_dir).map_err(|error| {
-            format!(
-                "FRR config for {node} at {}: {error}",
-                setup.config.display()
-            )
-        })?;
+        let config = setup
+            .read_config(scenario_dir)
+            .map_err(|error| match setup {
+                Setup::Static { .. } => format!("FRR static routes for {node}: {error}"),
+                Setup::Ospf { config } | Setup::Bgp { config } => {
+                    format!("FRR config for {node} at {}: {error}", config.display())
+                }
+            })?;
         Ok(Self {
             pathspace: pathspace(scenario, node),
-            protocol: setup.protocol,
+            protocol: setup.protocol(),
             config,
             config_dir: None,
             runtime_dir: None,
@@ -326,6 +365,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rejects_invalid_inline_static_routes() {
+        for (network, prefix_len, next_hop) in [
+            ("192.0.2.1", 24, "192.0.2.10"),
+            ("192.0.2.0", 33, "192.0.2.10"),
+            ("2001:db8::", 64, "192.0.2.10"),
+            ("2001:db8::", 64, "ff02::1"),
+        ] {
+            let route = StaticRoute {
+                network: network.parse().unwrap(),
+                prefix_len,
+                next_hop: next_hop.parse().unwrap(),
+            };
+            assert!(route.frr_line().is_err());
+        }
+    }
+
+    #[test]
     fn rejects_invalid_config_paths() {
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("scenarios");
         for invalid in [
@@ -335,8 +391,7 @@ mod tests {
             "absent.conf",
             "frr",
         ] {
-            let setup = Setup {
-                protocol: Protocol::Ospf,
+            let setup = Setup::Ospf {
                 config: invalid.into(),
             };
             assert!(setup.read_config(&source).is_err(), "{invalid}");
@@ -346,8 +401,7 @@ mod tests {
     #[test]
     fn rejects_config_for_different_protocol() {
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("scenarios");
-        let setup = Setup {
-            protocol: Protocol::Bgp,
+        let setup = Setup::Bgp {
             config: "frr/ospf-multi-area/cr1.conf".into(),
         };
         let error = setup.read_config(&source).unwrap_err().to_string();

@@ -13,7 +13,7 @@ ARG SOURCE_REVISION
 ARG SOURCE_DIRTY
 ENV EXPERIMENT_SOURCE_REVISION=${SOURCE_REVISION} EXPERIMENT_SOURCE_DIRTY=${SOURCE_DIRTY}
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    frr iproute2 iputils-ping iperf3 tcpdump procps coreutils util-linux \
+    frr iproute2 iputils-ping traceroute iperf3 tcpdump procps coreutils util-linux \
     openvswitch-switch ca-certificates bind9 bind9-dnsutils && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /src/target/release/experiment-runner /usr/local/bin/
 COPY --from=builder /src/target/release/mnexec /usr/local/bin/

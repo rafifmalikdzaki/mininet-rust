@@ -202,7 +202,7 @@ def static_routes(config, label, families):
         if prefix in routes:
             raise ValueError(f"{location}: duplicate static route prefix {prefix}")
         routes.add(prefix)
-        yield family, str(prefix), gateway
+        yield family, prefix, gateway
 
 
 def ospf_area(value, location):
@@ -406,7 +406,7 @@ def convert_links(links, nodes, families):
     return result, interfaces
 
 
-def route_command(family, prefix, gateway, interfaces, label):
+def validate_next_hop(family, gateway, interfaces, label):
     candidates = []
     for device, addresses in interfaces.items():
         address = addresses.get(family)
@@ -414,16 +414,17 @@ def route_command(family, prefix, gateway, interfaces, label):
             candidates.append(device)
     if len(candidates) != 1 or gateway.is_multicast or gateway.is_unspecified:
         raise ValueError(f"{label}: next hop {gateway} needs one unambiguous connected interface")
-    return f"ip -{family} route add {prefix} via {gateway} dev {candidates[0]} proto static"
 
 
-def configure_node(node, interfaces, families, configs):
+def configure_node(node, interfaces, families):
     name = node["name"]
     commands = ["set -e", "ip link set lo up"]
     for device, addresses in interfaces.items():
         # The research runner assigns its own IPv4 address to the first link.
         commands.extend([f"ip -4 address flush dev {device}", f"ip link set {device} up"])
         for family, address in addresses.items():
+            if family == 6:
+                commands.append(f"sysctl -qw net.ipv6.conf.{device}.keep_addr_on_down=1")
             nodad = " nodad" if family == 6 else ""
             commands.append(f"ip -{family} address add {address} dev {device}{nodad}")
 
@@ -432,10 +433,6 @@ def configure_node(node, interfaces, families, configs):
             commands.append("sysctl -qw net.ipv4.ip_forward=1")
         if 6 in families:
             commands.append("sysctl -qw net.ipv6.conf.all.forwarding=1")
-        if not node.get("protocols", []):
-            config, label = configs[name]
-            for family, prefix, gateway in static_routes(config, label, families):
-                commands.append(route_command(family, prefix, gateway, interfaces, label))
     else:
         for family in (4, 6):
             field = f"ipv{family}_gateway"
@@ -452,8 +449,8 @@ def configure_node(node, interfaces, families, configs):
             if family == 6 and gateway.is_link_local:
                 commands.append(f"ip -6 route add default via {gateway} dev {device} proto static")
             else:
-                commands.append(route_command(family, "default", gateway,
-                                              {device: interfaces[device]}, label))
+                validate_next_hop(family, gateway, {device: interfaces[device]}, label)
+                commands.append(f"ip -{family} route add default via {gateway} dev {device} proto static")
     return {"node": name, "command": "; ".join(commands)}
 
 
@@ -473,17 +470,22 @@ def convert(definition, name, asset_root, output_path):
     links, interfaces = convert_links(topology["links"], nodes, families)
     seeds = seed_directory(definition, asset_root)
     routers = [node for node in nodes.values() if node["type"] == "router"]
-    configs = {node["name"]: router_config(node, seeds) for node in routers}
-    steps = [configure_node(node, interfaces[node["name"]], families, configs)
+    steps = [configure_node(node, interfaces[node["name"]], families)
              for node in nodes.values() if node["type"] != "switch"]
     sidecars = {}
     for node in routers:
+        name_router = node["name"]
+        config, label = router_config(node, seeds)
         if not node.get("protocols", []):
+            routes = []
+            for family, prefix, gateway in static_routes(config, label, families):
+                validate_next_hop(family, gateway, interfaces[name_router], label)
+                routes.append({"network": str(prefix.network_address), "prefix_len": prefix.prefixlen,
+                               "next_hop": str(gateway)})
+            steps.append({"node": name_router, "frr": {"protocol": "static", "routes": routes}})
             continue
         if output_path is None:
             raise ValueError("managed FRR conversion requires --output for the config sidecars")
-        name_router = node["name"]
-        config, label = configs[name_router]
         protocol = node["protocols"][0].lower()
         filename = f"{name_router}.conf"
         if protocol == "ospf":
@@ -495,6 +497,14 @@ def convert(definition, name, asset_root, output_path):
             sidecars[filename] = bgp_config(config, label, interfaces[name_router], families)
         relative = Path(f"{output_path.name}.frr") / filename
         steps.append({"node": name_router, "frr": {"protocol": protocol, "config": str(relative)}})
+        if protocol == "bgp":
+            # Inline Linux next hops follow FRR's ECMP changes across veth down/up.
+            # Reused kernel nexthop groups can retain the survivor after both peers return.
+            steps.append({
+                "node": name_router,
+                "command": f"vtysh -N mnr-{name}-{name_router} -d zebra "
+                           "-c 'configure terminal' -c 'no zebra nexthop kernel enable' -c end",
+            })
 
     scenario = {
         "name": name,

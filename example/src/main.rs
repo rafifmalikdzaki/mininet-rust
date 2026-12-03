@@ -613,7 +613,7 @@ fn execute_step<'a>(
                 Ok(()) => StepAttempt {
                     stdout: format!(
                         "started zebra and {} in {}\n",
-                        step.frr.protocol.daemon(),
+                        step.frr.protocol().daemon(),
                         router.pathspace
                     )
                     .into_bytes(),
@@ -992,7 +992,7 @@ mod tests {
             .iter()
             .filter_map(|step| match step {
                 Step::Frr(step) => {
-                    assert!(matches!(step.frr.protocol, frr::Protocol::Bgp));
+                    assert!(matches!(step.frr.protocol(), frr::Protocol::Bgp));
                     frr::Router::new(&scenario.name, &step.node, &source, &step.frr).unwrap();
                     Some(step.node.as_str())
                 }
@@ -1014,7 +1014,7 @@ mod tests {
             .iter()
             .filter_map(|step| match step {
                 Step::Frr(step) => {
-                    assert!(matches!(step.frr.protocol, frr::Protocol::Bgp));
+                    assert!(matches!(step.frr.protocol(), frr::Protocol::Bgp));
                     frr::Router::new(&scenario.name, &step.node, &source, &step.frr).unwrap();
                     Some(step.node.as_str())
                 }
