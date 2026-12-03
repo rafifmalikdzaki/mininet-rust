@@ -20,7 +20,7 @@ earlier design and add routing, tenancy, or a link-failure model on top.
 | MCP graph bounds | 256 nodes / 1024 links. The research runner itself is bounded by kernel resources, not this limit. |
 | Scenario commands run as root in a privileged container | Treat every scenario as trusted code. Do not run untrusted designs. |
 | Steps are fail-fast | A failed step stops later steps. Test independent failures in separate scenarios or add `continue_on_failure` support first. |
-| No built-in link parameters in the scenario schema | Apply `tc`/netem, bonding, or VXLAN inside step commands. The core `TCLink` exists, but the research runner’s custom graph uses default links. |
+| Custom graphs use default links | Use typed netem steps for per-endpoint egress delay and loss. Bonding and VXLAN use command steps. |
 
 ## 2. Layer model
 
@@ -63,7 +63,7 @@ earlier design and add routing, tenancy, or a link-failure model on top.
 | D02 routing partial | `ospf-ovs.json` | implemented, OSPF over OVS |
 | D06a | `dual-home-ovs.json` | implemented, active-backup failover |
 | D12 | failure steps in the OVS and ring scenarios | partial |
-| D07 | `ring-isis.json` | implemented, direct router links |
+| D07 | `ring-isis.json`, `ring-isis-netem.json` | direct router links, link cut, and silent egress loss |
 | D03 | `vrf-lite.json` | implemented (reduced), Linux VRF isolation |
 
 The remaining full D01 scale-out, D02, full D03, D05, D06b, and D08–D11 designs are
@@ -735,15 +735,17 @@ the initial scope; EVPN is not implemented.
 
 ## 5.5 Link impairment
 
-```sh
-tc qdisc add dev h1-eth0 root netem delay 20ms 5ms loss 1%
-tc qdisc show dev h1-eth0
-tc qdisc del dev h1-eth0 root
+```json
+{"node":"h1","netem":{"action":"apply","interface":"h1-eth0","delay_ms":20,"loss_percent":1}}
+{"node":"h1","command":"tc -s qdisc show dev h1-eth0","expect_stdout":"delay 20ms"}
+{"node":"h1","netem":{"action":"clear","interface":"h1-eth0"}}
 ```
 
-Use this in D02/D05/D07/D09 to measure convergence under impaired links. The
-scenario runner does not expose link parameters in its schema, so these are
-explicit steps.
+Use these steps in D02/D05/D07/D09 to measure convergence under impaired links.
+The D07 netem preset verifies 100% loss on one egress, then impairs both
+egress directions on the link to test failover. It records the preferred
+route before, during, and after the impairment. Its convergence retry window
+allows the IS-IS adjacencies to expire while the link stays up.
 
 ---
 
@@ -793,7 +795,7 @@ D12 is a fault-injection suite over the other scenarios, not a single JSON file.
 | Gap | Affects | Resolution |
 |---|---|---|
 | No `continue_on_failure` | multi-fault designs | runner option, or split scenarios |
-| No link params in scenario schema | D02/D05/D07/D09 impairment | add `tc` steps or schema support |
+| Typed netem egress delay and loss | D02/D05/D07/D09 impairment | use command steps for other traffic-control settings |
 | No LACP on LinuxBridge | D06b | OVS or external switch |
 | Per-VRF FRR and shared-service leak unproven | D03 expansion | add FRR VRF instances and route-leak tests |
 | VXLAN kernel support unproven | D05 | minimal two-VTEP smoke test |

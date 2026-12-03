@@ -377,9 +377,15 @@ fn event_line(v: &Value) -> String {
             text(v, "exit_code"),
             text(v, "duration_ms"),
             text(v, "attempt"),
-            match v.get("frr") {
-                Some(frr) => format!("frr {} · {}", text(frr, "protocol"), text(frr, "config")),
-                None => text(v, "command"),
+            match (v.get("frr"), v.get("netem")) {
+                (Some(frr), _) =>
+                    format!("frr {} · {}", text(frr, "protocol"), text(frr, "config")),
+                (_, Some(netem)) => format!(
+                    "netem {} · {}",
+                    text(netem, "action"),
+                    text(netem, "interface")
+                ),
+                _ => text(v, "command"),
             }
         ),
         "finish" => format!(
@@ -1160,6 +1166,25 @@ mod tests {
             ..Snapshot::default()
         };
         assert_eq!(state(&snapshot).0, "FAILED");
+    }
+
+    #[test]
+    fn step_event_names_typed_actions_and_legacy_commands() {
+        for (action, label) in [
+            (json!({"command":"ping"}), "ping"),
+            (
+                json!({"frr":{"protocol":"ospf","config":"r1.conf"}}),
+                "frr ospf · r1.conf",
+            ),
+            (
+                json!({"netem":{"action":"clear","interface":"r1-eth0"}}),
+                "netem clear · r1-eth0",
+            ),
+        ] {
+            let mut event = action;
+            event["event"] = json!("step");
+            assert!(event_line(&event).ends_with(label));
+        }
     }
 
     #[test]

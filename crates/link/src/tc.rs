@@ -58,8 +58,7 @@ pub(crate) const PSCHED_SHIFT: u32 = 6;
 /// (iproute2's `tc_netem_qopt` default: `.limit = 1000`).
 pub(crate) const NETEM_DEFAULT_LIMIT: u32 = 1000;
 
-/// Qdisc handle `10:` used by Python's `TCIntf.delayCmds`
-/// (`handle 10: netem ...`), i.e. major 10 minor 0.
+/// Root qdisc handle `a0:` used by the Rust netem implementation.
 pub(crate) const NETEM_HANDLE: u32 = 0x00A0_0000;
 
 /// `TC_H_ROOT` (0xFFFFFFFF) as u32 — parent value identifying the root
@@ -145,12 +144,19 @@ pub fn build_netem_options(cfg: &NetemConfig) -> Vec<u8> {
 /// One qdisc as reported by `RTM_GETQDISC` (`tc qdisc show dev <intf>`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QdiscInfo {
-    /// Qdisc handle (e.g. `0x00A00000` for `10:`).
+    /// Qdisc handle (e.g. `0x00A00000` for `a0:`).
     pub handle: u32,
     /// Parent handle (`0xFFFFFFFF` for root).
     pub parent: u32,
     /// Qdisc kind (`"netem"`, `"noqueue"`, `"htb"`, ...).
     pub kind: String,
+}
+
+impl QdiscInfo {
+    /// Whether this is a root qdisc with an explicit handle.
+    pub fn is_explicit_root(&self) -> bool {
+        self.parent == TC_H_ROOT && self.handle != 0
+    }
 }
 
 /// Stateless TrafficControl facade. It owns no socket and no runtime: every
@@ -201,7 +207,7 @@ impl Tc {
     }
 
     /// Install a netem root qdisc on `ifname` (equivalent of
-    /// `tc qdisc add dev <ifname> root handle 10: netem <args>`).
+    /// `tc qdisc add dev <ifname> root handle a0: netem <args>`).
     /// `nl` resolves the interface name to its index and carries the
     /// connection the message is sent on.
     pub fn add_netem(&self, nl: &Netlink, ifname: &str, cfg: &NetemConfig) -> Result<()> {
@@ -238,16 +244,43 @@ impl Tc {
         // there is nothing to delete — and deleting handle 0 would just
         // ENOENT. (Python likewise skips noqueue/prio.)
         let Some(handle) = self
-            .qdisc_list(nl, ifname)?
+            .qdisc_list_index(nl, index)?
             .into_iter()
-            .find(|q| q.parent == TC_H_ROOT && q.handle != 0)
+            .find(QdiscInfo::is_explicit_root)
             .map(|q| q.handle)
         else {
             return Ok(());
         };
+        self.del_root_qdisc_handle(nl, index, handle, None)
+    }
+
+    /// Remove the root netem qdisc installed by [`Tc::add_netem_index`].
+    /// The caller must track ownership of the interface and qdisc. Returns
+    /// `false` if no root qdisc matches the expected handle and kind.
+    pub fn del_netem_index(&self, nl: &Netlink, ifindex: u32) -> Result<bool> {
+        let found = self
+            .qdisc_list_index(nl, ifindex)?
+            .iter()
+            .any(|q| q.is_explicit_root() && q.handle == NETEM_HANDLE && q.kind == "netem");
+        if found {
+            self.del_root_qdisc_handle(nl, ifindex, NETEM_HANDLE, Some("netem"))?;
+        }
+        Ok(found)
+    }
+
+    fn del_root_qdisc_handle(
+        &self,
+        nl: &Netlink,
+        index: u32,
+        handle: u32,
+        kind: Option<&str>,
+    ) -> Result<()> {
         let mut msg = TcMessage::with_index(index as i32);
         msg.header.parent = TcHandle::ROOT;
         msg.header.handle = TcHandle::from(handle);
+        if let Some(kind) = kind {
+            msg.attributes.push(TcAttribute::Kind(kind.to_string()));
+        }
         self.send_qdisc(nl, RouteNetlinkMessage::DelQueueDiscipline(msg), 0)
     }
 
@@ -256,6 +289,10 @@ impl Tc {
     /// and carries the connection the dump is sent on.
     pub fn qdisc_list(&self, nl: &Netlink, ifname: &str) -> Result<Vec<QdiscInfo>> {
         let index = require_index(nl, ifname)?;
+        self.qdisc_list_index(nl, index)
+    }
+
+    fn qdisc_list_index(&self, nl: &Netlink, index: u32) -> Result<Vec<QdiscInfo>> {
         nl.run_fut(async {
             let mut stream = nl.handle().qdisc().get().index(index as i32).execute();
             let mut out = Vec::new();
@@ -458,12 +495,38 @@ mod tests {
             "netem qdisc missing in {qdiscs:?}"
         );
 
-        tc.del_root_qdisc(&nl, &a).unwrap();
+        let index = nl.link_index(&a).unwrap().unwrap();
+        assert!(tc.del_netem_index(&nl, index).unwrap());
         let qdiscs = tc.qdisc_list(&nl, &a).unwrap();
         assert!(
             !qdiscs.iter().any(|q| q.kind == "netem"),
             "netem qdisc still present in {qdiscs:?}"
         );
+        assert!(!tc.del_netem_index(&nl, index).unwrap());
+
+        for (kind, handle) in [("pfifo", NETEM_HANDLE), ("netem", NETEM_HANDLE + (1 << 16))] {
+            let mut qdisc = TcMessage::with_index(index as i32);
+            qdisc.header.parent = TcHandle::ROOT;
+            qdisc.header.handle = TcHandle::from(handle);
+            qdisc.attributes.push(TcAttribute::Kind(kind.to_string()));
+            if kind == "netem" {
+                qdisc.attributes.push(TcAttribute::Other(DefaultNla::new(
+                    TCA_OPTIONS | NLA_F_NESTED,
+                    build_netem_options(&NetemConfig::default()),
+                )));
+            }
+            tc.send_qdisc(
+                &nl,
+                RouteNetlinkMessage::NewQueueDiscipline(qdisc),
+                NLM_F_CREATE | NLM_F_EXCL,
+            )
+            .unwrap();
+            assert!(!tc.del_netem_index(&nl, index).unwrap());
+            assert!(tc.qdisc_list(&nl, &a).unwrap().iter().any(|qdisc| {
+                qdisc.is_explicit_root() && qdisc.kind == kind && qdisc.handle == handle
+            }));
+            tc.del_root_qdisc(&nl, &a).unwrap();
+        }
 
         nl.link_delete(&a).unwrap();
         // Deleting one veth end removes the whole pair, so b is already

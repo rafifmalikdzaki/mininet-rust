@@ -1,5 +1,6 @@
 mod capture;
 mod frr;
+mod netem;
 
 use mn_net::{Mininet, MininetOptions};
 use mn_topo::{Attrs, Topo};
@@ -61,6 +62,7 @@ struct Link {
 enum Step {
     Command(CommandStep),
     Frr(FrrStep),
+    Netem(NetemStep),
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -83,11 +85,19 @@ struct FrrStep {
     #[serde(default = "default_timeout")]
     timeout_secs: u64,
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NetemStep {
+    id: Option<String>,
+    node: String,
+    netem: netem::Action,
+}
 impl Step {
     fn id(&self) -> Option<&str> {
         match self {
             Self::Command(step) => step.id.as_deref(),
             Self::Frr(step) => step.id.as_deref(),
+            Self::Netem(step) => step.id.as_deref(),
         }
     }
 
@@ -95,13 +105,14 @@ impl Step {
         match self {
             Self::Command(step) => &step.node,
             Self::Frr(step) => &step.node,
+            Self::Netem(step) => &step.node,
         }
     }
 
     fn retry_secs(&self) -> u64 {
         match self {
             Self::Command(step) => step.retry_secs,
-            Self::Frr(_) => 0,
+            Self::Frr(_) | Self::Netem(_) => 0,
         }
     }
 
@@ -111,6 +122,7 @@ impl Step {
                 command: &step.command,
             },
             Self::Frr(step) => StepAction::Frr { frr: &step.frr },
+            Self::Netem(step) => StepAction::Netem { netem: &step.netem },
         }
     }
 }
@@ -154,7 +166,7 @@ fn validate(s: &Scenario) -> Result<()> {
             return Err(format!("duplicate node {}", node.name).into());
         }
     }
-    let mut ports = HashSet::new();
+    let mut interfaces = HashMap::new();
     let mut counts: HashMap<&str, i64> = HashMap::new();
     for link in &s.links {
         if link.a == link.b
@@ -167,14 +179,18 @@ fn validate(s: &Scenario) -> Result<()> {
             let count = counts.entry(name.as_str()).or_default();
             let base = i64::from(matches!(nodes[name.as_str()], Kind::Switch));
             let port = explicit.unwrap_or(*count + base);
-            if !(base..=999).contains(&port) || !ports.insert((name.as_str(), port)) {
+            if !(base..=999).contains(&port) {
                 return Err(format!("invalid or duplicate port {name}:{port}").into());
             }
-            if name.len() + "-eth".len() + port.to_string().len() > 15 {
+            let interface = mn_link::intf_name(name, port as u32);
+            if interface.len() > mn_netlink::IFNAMSIZ_MAX {
                 return Err(format!(
-                    "interface {name}-eth{port} exceeds the 15-character kernel limit; shorten the node name or use a lower port"
+                    "interface {interface} exceeds the 15-character kernel limit; shorten the node name or use a lower port"
                 )
                 .into());
+            }
+            if interfaces.insert(interface, name.as_str()).is_some() {
+                return Err(format!("invalid or duplicate port {name}:{port}").into());
             }
             *count += 1;
         }
@@ -203,6 +219,17 @@ fn validate(s: &Scenario) -> Result<()> {
                     return Err(format!("duplicate FRR setup for node {}", step.node).into());
                 }
             }
+            Step::Netem(step) => {
+                let interface = step.netem.interface();
+                if interfaces.get(interface) != Some(&step.node.as_str()) {
+                    return Err(format!(
+                        "netem interface {interface:?} is not a topology link endpoint on {}",
+                        step.node
+                    )
+                    .into());
+                }
+                step.netem.validate()?;
+            }
             Step::Command(_) => {}
         }
         if let Some(id) = step.id() {
@@ -219,9 +246,7 @@ fn validate(s: &Scenario) -> Result<()> {
     }
     if let Some(config) = &s.capture {
         if !matches!(nodes.get(config.node.as_str()), Some(Kind::Host))
-            || !ports.iter().any(|(node, port)| {
-                *node == config.node && config.interface == format!("{node}-eth{port}")
-            })
+            || interfaces.get(config.interface.as_str()) != Some(&config.node.as_str())
         {
             return Err(format!(
                 "capture interface {} is not a linked interface on host {}",
@@ -326,6 +351,7 @@ struct StepResult<'a> {
 enum StepAction<'a> {
     Command { command: &'a str },
     Frr { frr: &'a frr::Setup },
+    Netem { netem: &'a netem::Action },
 }
 
 #[derive(Default)]
@@ -531,7 +557,12 @@ impl Drop for Network {
     }
 }
 
-fn execute_step(net: &Mininet, step: &Step, routers: &mut FrrRouters<'_>) -> Result<StepAttempt> {
+fn execute_step<'a>(
+    net: &Mininet,
+    step: &'a Step,
+    routers: &mut FrrRouters<'_>,
+    impairments: &mut netem::Active<'a>,
+) -> Result<StepAttempt> {
     let node = net.get(step.node()).ok_or("node disappeared")?;
     match step {
         Step::Command(step) => {
@@ -588,6 +619,19 @@ fn execute_step(net: &Mininet, step: &Step, routers: &mut FrrRouters<'_>) -> Res
                 },
             })
         }
+        Step::Netem(step) => Ok(match impairments.execute(net, &step.node, &step.netem) {
+            Ok(message) => StepAttempt {
+                stdout: message.into_bytes(),
+                exit_code: Some(0),
+                success: true,
+                ..Default::default()
+            },
+            Err(error) => StepAttempt {
+                stderr: format!("{error}\n").into_bytes(),
+                exit_code: Some(1),
+                ..Default::default()
+            },
+        }),
     }
 }
 
@@ -618,6 +662,7 @@ fn run(s: &Scenario, dir: &Path, hold_secs: u64, mut routers: FrrRouters<'_>) ->
         namespaces: Vec::new(),
     };
     let mut packet_capture = None;
+    let mut impairments = netem::Active::default();
     let outcome = (|| -> Result<()> {
         for step in &s.steps {
             if let Step::Frr(step) = step {
@@ -663,7 +708,7 @@ fn run(s: &Scenario, dir: &Path, hold_secs: u64, mut routers: FrrRouters<'_>) ->
                 attempt += 1;
                 let start = Instant::now();
                 let started_at_ms = timestamp();
-                let output = execute_step(&net.net, step, &mut routers)?;
+                let output = execute_step(&net.net, step, &mut routers, &mut impairments)?;
                 let ended_at_ms = timestamp();
                 let result = StepResult {
                     step_id: step.id(),
@@ -700,7 +745,7 @@ fn run(s: &Scenario, dir: &Path, hold_secs: u64, mut routers: FrrRouters<'_>) ->
                     }
                 }
                 check_interrupted()?;
-                if matches!(step, Step::Frr(_)) && !output.success {
+                if !matches!(step, Step::Command(_)) && !output.success {
                     return Err(format!(
                         "step {index} on {} failed: {}",
                         step.node(),
@@ -736,26 +781,26 @@ fn run(s: &Scenario, dir: &Path, hold_secs: u64, mut routers: FrrRouters<'_>) ->
         check_interrupted()
     })();
     let packet_stopped = packet_capture.map_or(Ok(()), |mut active| active.stop());
-    let mut frr_errors = Vec::new();
+    let mut cleanup_errors = impairments.cleanup(&net.net, dir);
     for router in routers.values_mut() {
         if let Err(error) = router.stop() {
-            frr_errors.push(error.to_string());
+            cleanup_errors.push(error.to_string());
         }
     }
     let captured = capture_frr(s, dir, &routers);
     for router in routers.values_mut() {
         if let Err(error) = router.cleanup() {
-            frr_errors.push(error.to_string());
+            cleanup_errors.push(error.to_string());
         }
     }
     let stopped = net.stop();
-    let stopped = if frr_errors.is_empty() {
+    let stopped = if cleanup_errors.is_empty() {
         stopped
     } else {
         if let Err(error) = stopped {
-            frr_errors.push(error.to_string());
+            cleanup_errors.push(error.to_string());
         }
-        Err(frr_errors.join("; ").into())
+        Err(cleanup_errors.join("; ").into())
     };
     match (outcome, packet_stopped, captured, stopped) {
         (Err(e), packet_stopped, captured, stopped) => Err(format!(
@@ -899,7 +944,7 @@ mod tests {
                 Step::Frr(step) => {
                     Some(frr::Router::new(&scenario.name, &step.node, &source, &step.frr).unwrap())
                 }
-                Step::Command(_) => None,
+                Step::Command(_) | Step::Netem(_) => None,
             })
             .collect();
         assert_eq!(routers.len(), 6);
@@ -913,6 +958,58 @@ mod tests {
             r#"{"node":"r1","frr":{"protocol":"ospf","config":"r1.conf"},"expect_stdout":"Full"}"#,
             r#"{"node":"r1","frr":{"protocol":"ospf","config":"r1.conf","pathspace":"custom"}}"#,
             r#"{"node":"r1","frr":{"protocol":"isis","config":"r1.conf"}}"#,
+        ] {
+            assert!(serde_json::from_str::<Step>(step).is_err(), "{step}");
+        }
+    }
+
+    #[test]
+    fn accepts_d07_netem_preset_and_preserves_the_action_in_artifacts() {
+        let scenario: Scenario =
+            serde_json::from_str(include_str!("../scenarios/ring-isis-netem.json")).unwrap();
+        validate(&scenario).unwrap();
+        let step = scenario
+            .steps
+            .iter()
+            .find(|step| matches!(step, Step::Netem(_)))
+            .unwrap();
+        assert_eq!(step.retry_secs(), 0);
+        assert_eq!(
+            serde_json::to_value(step.action()).unwrap(),
+            json!({"netem":{"action":"apply","interface":"r1-eth0","delay_ms":20}}),
+        );
+    }
+
+    #[test]
+    fn validates_netem_parameters_and_link_ownership() {
+        let mut input = json!({
+            "name":"demo",
+            "nodes":[{"name":"r1","kind":"host"},{"name":"s1","kind":"switch"}],
+            "links":[{"a":"r1","b":"s1"}],
+            "steps":[{"node":"r1","netem":{"action":"apply","interface":"r1-eth0","loss_percent":12.5}}]
+        });
+        assert!(validate(&serde_json::from_value(input.clone()).unwrap()).is_ok());
+        for invalid in [
+            json!({"action":"apply","interface":"r1-eth0"}),
+            json!({"action":"apply","interface":"r1-eth0","loss_percent":-0.1}),
+            json!({"action":"apply","interface":"r1-eth0","loss_percent":100.1}),
+            json!({"action":"apply","interface":"r1-eth0","delay_ms":u64::MAX}),
+            json!({"action":"apply","interface":"r1-eth01","delay_ms":20}),
+            json!({"action":"apply","interface":"s1-eth1","delay_ms":20}),
+        ] {
+            input["steps"][0]["netem"] = invalid;
+            assert!(validate(&serde_json::from_value(input.clone()).unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    fn netem_steps_reject_unknown_or_mixed_fields() {
+        for step in [
+            r#"{"node":"r1","netem":{"action":"clear","interface":"r1-eth0","delay_ms":20}}"#,
+            r#"{"node":"r1","netem":{"action":"apply","interface":"r1-eth0","delay_ms":-1}}"#,
+            r#"{"node":"r1","netem":{"action":"clear","interface":"r1-eth0"},"retry_secs":4}"#,
+            r#"{"node":"r1","netem":{"action":"clear","interface":"r1-eth0"},"command":"true"}"#,
+            r#"{"node":"r1","netem":{"action":"clear","interface":"r1-eth0"},"frr":{"protocol":"ospf","config":"r1.conf"}}"#,
         ] {
             assert!(serde_json::from_str::<Step>(step).is_err(), "{step}");
         }
@@ -1018,7 +1115,7 @@ mod tests {
             .iter()
             .filter_map(|step| match step {
                 Step::Command(step) => step.id.as_deref().map(|id| (id, step.command.as_str())),
-                Step::Frr(_) => None,
+                Step::Frr(_) | Step::Netem(_) => None,
             })
             .collect();
         assert_eq!(
