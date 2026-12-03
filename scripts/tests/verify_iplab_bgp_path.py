@@ -17,11 +17,15 @@ LEFT = ["192.168.0.0/24", "192.168.1.0/24"]
 RIGHT = ["192.168.2.0/24", "192.168.3.0/24"]
 
 
-def append_checks(scenario, allow_frr84_recovery=False):
+def append_checks(scenario, allow_frr84_recovery=False, traceroute=False):
     def add(node, identifier, command, retry=0):
         scenario["steps"].append({
             "node": node, "id": identifier, "command": command, "retry_secs": retry,
         })
+
+    def trace(node, identifier, destination):
+        if traceroute:
+            add(node, identifier, f"traceroute -n -m 6 -q 1 -w 2 {destination}")
 
     def vty(node, *commands, daemon="bgpd"):
         pathspace = f"mnr-{scenario['name']}-{node}"
@@ -67,10 +71,12 @@ def append_checks(scenario, allow_frr84_recovery=False):
             show = vty(node, f"show bgp ipv4 unicast neighbors {peer} advertised-routes json")
             add(node, f"advertised-{node}-{index}", show)
 
+    trace("h3", "trace-return-baseline", "192.168.0.2")
     config("r1", "router-id-enable", "router bgp 65001", "bgp bestpath compare-routerid")
     refresh("r1", "*", "in", "router-id")
     route("r1", "router-id-r2", RIGHT[0], "10.10.0.2")
     rib("r1", "router-id-rib", RIGHT[0], [r'"selectionReason"[[:space:]]*:[[:space:]]*"Router ID"'])
+    trace("h1", "trace-router-id", "192.168.2.2")
     config("r1", "router-id-restore", "router bgp 65001", "no bgp bestpath compare-routerid")
 
     config("r1", "localpref-enable", "route-map PREFER_R3 permit 10",
@@ -81,6 +87,8 @@ def append_checks(scenario, allow_frr84_recovery=False):
     for index, prefix in enumerate(RIGHT):
         route("r1", f"localpref-r3-{index}", prefix, "10.10.0.6")
         rib("r1", f"localpref-rib-{index}", prefix, [r'"locPrf"[[:space:]]*:[[:space:]]*200'])
+    trace("h1", "trace-localpref", "192.168.2.2")
+    trace("h3", "trace-return-localpref", "192.168.0.2")
     config("r1", "localpref-restore", "router bgp 65001", "address-family ipv4 unicast",
            "neighbor 10.10.0.6 route-map IMPORT_EBGP in", "exit-address-family", "exit",
            "no route-map PREFER_R3")
@@ -99,6 +107,8 @@ def append_checks(scenario, allow_frr84_recovery=False):
         route("r1", f"med-select-{index}", prefix, hop)
         rib("r1", f"med-rib-{index}", prefix,
             [rf'"metric"[[:space:]]*:[[:space:]]*{metric}' for metric in (50, 100)])
+    trace("h1", "trace-med-h3", "192.168.2.2")
+    trace("h1", "trace-med-h4", "192.168.3.2")
     for node, peer in [("r2", "10.10.0.1"), ("r3", "10.10.0.5")]:
         config(node, f"med-restore-{node}", "router bgp 65002", "address-family ipv4 unicast",
                f"neighbor {peer} route-map EXPORT_EBGP out", "exit-address-family", "exit",
@@ -108,9 +118,14 @@ def append_checks(scenario, allow_frr84_recovery=False):
     config("r4", "multipath-enable", "router bgp 65003", "address-family ipv4 unicast",
            "maximum-paths 2")
     route("r4", "multipath-two", LEFT[0], "10.10.0.13", "10.10.0.17")
+    trace("h3", "trace-ecmp-h1", "192.168.0.2")
+    trace("h3", "trace-ecmp-h2", "192.168.1.2")
+    trace("h4", "trace-ecmp-h4-h1", "192.168.0.2")
+    trace("h4", "trace-ecmp-h4-h2", "192.168.1.2")
     add("r4", "multipath-link-down", "ip link set r4-eth2 down")
     route("r4", "multipath-survivor", LEFT[0], "10.10.0.17")
     add("h3", "multipath-survivor-ping", "ping -n -c 3 -W 2 192.168.0.2", retry=15)
+    trace("h3", "trace-survivor", "192.168.0.2")
     add("r4", "multipath-link-up", "ip link set r4-eth2 up")
     next_hops = ("10.10.0.13", "10.10.0.17")
     show_zebra = vty("r4", f"show ip route {LEFT[0]}", daemon="zebra")
@@ -152,7 +167,7 @@ def append_checks(scenario, allow_frr84_recovery=False):
                 f"ping -n -c 3 -W 2 192.168.{destination}.2", retry=15)
 
 
-def verify_run(run):
+def verify_run(run, require_traceroute=False):
     def require(condition, message):
         if not condition:
             raise ValueError(message)
@@ -221,6 +236,35 @@ def verify_run(run):
         for destination in destinations:
             require("3 packets transmitted, 3 received" in stdout(f"ping-{source}-h{destination}"),
                     f"{source} -> h{destination}: expected three replies")
+    if require_traceroute or any(identifier.startswith("trace-") for identifier in completed):
+        return_hops = set(PEERS["r4"])
+        expected = {
+            "trace-router-id": ("192.168.2.2", {"10.10.0.2"}),
+            "trace-localpref": ("192.168.2.2", {"10.10.0.6"}),
+            "trace-med-h3": ("192.168.2.2", {"10.10.0.2"}),
+            "trace-med-h4": ("192.168.3.2", {"10.10.0.6"}),
+            "trace-return-baseline": ("192.168.0.2", return_hops),
+            "trace-return-localpref": ("192.168.0.2", return_hops),
+            "trace-ecmp-h1": ("192.168.0.2", return_hops),
+            "trace-ecmp-h2": ("192.168.1.2", return_hops),
+            "trace-ecmp-h4-h1": ("192.168.0.2", return_hops),
+            "trace-ecmp-h4-h2": ("192.168.1.2", return_hops),
+            "trace-survivor": ("192.168.0.2", {"10.10.0.17"}),
+        }
+        second = {}
+        for identifier, (destination, allowed) in expected.items():
+            require(identifier in completed, f"missing completed traceroute {identifier}")
+            hops = [line.split() for line in stdout(identifier).splitlines()]
+            addresses = {int(row[0]): row[1] for row in hops
+                         if len(row) >= 2 and row[0].isdigit()}
+            require(addresses.get(2) in allowed and destination in addresses.values(),
+                    f"{identifier}: unexpected traceroute {addresses}")
+            second[identifier] = addresses[2]
+        require(second["trace-return-baseline"] == second["trace-return-localpref"],
+                "LOCAL_PREF on r1 changed the reverse flow through r4")
+        print("Verified eleven end-host traces. ECMP transit hops from h3, then h4, to h1/h2:",
+              second["trace-ecmp-h1"], second["trace-ecmp-h2"],
+              second["trace-ecmp-h4-h1"], second["trace-ecmp-h4-h2"])
     print("Verified 5 sessions, 10 directional advertisements, 4 dual-path prefixes, "
           "router-ID, LOCAL_PREF, MED, multipath failover and recovery, and 8 directional pings")
 
@@ -232,11 +276,13 @@ def main():
     parser.add_argument("--check-run", type=Path, help="check FRR JSON and steps in a completed run")
     parser.add_argument("--allow-frr84-recovery", action="store_true",
                         help="rebuild a stale Linux nexthop group after Zebra recovers")
+    parser.add_argument("--traceroute", action="store_true",
+                        help="exercise the guide's end-host traceroutes during policy changes")
     args = parser.parse_args()
     if args.check_run is not None:
         if args.scenario is not None:
             parser.error("--check-run takes only a completed run directory")
-        verify_run(args.check_run)
+        verify_run(args.check_run, args.traceroute)
         return
     if args.scenario is None or args.output is None:
         parser.error("provide the imported scenario and a new output file")
@@ -245,7 +291,7 @@ def main():
     scenario = json.loads(args.scenario.read_text(encoding="utf-8"))
     if scenario["name"] != "bgp-path-lab":
         parser.error("expected the imported bgp-path-lab scenario")
-    append_checks(scenario, args.allow_frr84_recovery)
+    append_checks(scenario, args.allow_frr84_recovery, args.traceroute)
     with args.output.open("x", encoding="utf-8") as file:
         file.write(json.dumps(scenario, indent=2) + "\n")
 
