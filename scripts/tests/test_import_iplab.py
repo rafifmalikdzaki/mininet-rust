@@ -106,6 +106,20 @@ class ImportIplabTest(unittest.TestCase):
         seed.unlink()
         self.reject("frr.conf", "--asset-root", self.root)
 
+    def test_default_gateway_uses_lowest_numbered_host_port(self):
+        topology = self.canvas["topology"]
+        second = copy.deepcopy(topology["links"][0])
+        second["id"] = "second"
+        for port, end, address in zip((3, 4), second["ends"], ("198.51.100.2", "198.51.100.1")):
+            end.update(port=port, interface_id=f"if-{port:012x}", ipv4=f"{address}/24", ipv6="")
+        topology["links"].append(second)
+        host = topology["nodes"][0]
+        self.reject("connected interface")
+        host.update(ipv4_gateway="198.51.100.1", ipv6_gateway="fe80::1")
+        command = self.result("convert")["steps"][0]["command"]
+        self.assertIn("default via 198.51.100.1 dev h1-eth3", command)
+        self.assertIn("default via fe80::1 dev h1-eth3", command)
+
     def test_single_family_uses_only_the_requested_forwarding(self):
         for family, other, route_command in ((4, 6, "ip route"), (6, 4, "ipv6 route")):
             with self.subTest(family=family):

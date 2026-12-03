@@ -350,7 +350,14 @@ def configure_node(node, interfaces, families, seeds):
             if family not in families:
                 raise ValueError(f"{label} conflicts with address_family")
             gateway = parse_ip(value, family, label, ipaddress.ip_address)
-            commands.append(route_command(family, "default", gateway, interfaces, label))
+            if not interfaces:
+                raise ValueError(f"{label}: host has no interface for its default gateway")
+            device = min(interfaces, key=lambda dev: int(dev.rsplit("-eth", 1)[1]))
+            if family == 6 and gateway.is_link_local:
+                commands.append(f"ip -6 route add default via {gateway} dev {device} proto static")
+            else:
+                commands.append(route_command(family, "default", gateway,
+                                              {device: interfaces[device]}, label))
     return {"node": name, "command": "; ".join(commands)}
 
 
