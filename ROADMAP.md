@@ -43,7 +43,7 @@ a benchmark, and a report.
 | D08 hub-spoke BGP | **implemented (reduced)** — `bgp-withdraw` (2 spokes, default-only exports, prefix withdrawal and restoration) | add third spoke, server hosts, link failure and rejected-prefix checks |
 | D09 torus scale | planned | generator + 16/36-router runs, leak and timing budget |
 | D10 service chain | planned | firewall/NAT tenant policy matrix |
-| D11 IPv6 anycast | planned | OSPFv3/BGP, dual-stack, failover, IPv6 probes |
+| D11 IPv6 anycast | reduced preset | Dual-stack eBGP, IPv6 anycast failover and route probes |
 | D12 chaos | **partial** — timeouts, nonzero exits, trunk failure | signals, daemon kill, repeated start/stop, leak checks |
 
 ## Workstreams
@@ -149,7 +149,7 @@ matrix can detect a misconfiguration, and per-VRF evidence is retained.
 
 ### 90 days
 
-- D05 VXLAN and D11 IPv6 anycast;
+- D05 VXLAN and full D11 IPv6 anycast topology;
 - D09 100-node scale run;
 - full chaos matrix and leak budget;
 - consolidated research report with reproducibility package.

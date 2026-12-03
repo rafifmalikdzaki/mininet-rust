@@ -49,6 +49,7 @@ Choose a file under `/scenarios/` in the container:
 | `ring-isis-netem.json` | D07 ring with typed egress delay and loss, alternate-path reachability, and restoration |
 | `clos-ebgp.json` | L3 leaf/spine eBGP, ECMP, and an uplink failure |
 | `ospf-multi-area.json` | Reduced D02 with areas 0, 1 and 2, inter-area routes and bidirectional client reachability |
+| `d11-ipv6-anycast.json` | Reduced D11 with IPv4 and IPv6 eBGP sessions and two IPv6 anycast sites |
 | `vrf-lite.json` | Two PEs, two tenants, overlapping prefixes, VRF isolation |
 | `multi-tenant.json` | Three sites and three isolated tenants using overlapping addresses |
 | `multi-tenant-fault.json` | Multi-tenant topology with trunk failure and recovery |
@@ -67,7 +68,7 @@ designs and benchmarks.
 
 ## Scenario format
 
-JSON object: `name`, optional `switch`, `nodes`, `links`, and `steps`. Nodes have `name` (1–9 ASCII letters, digits or underscores) and `kind` (`host` or `switch`). Links have endpoint names `a`, `b` and optional integer `port_a`, `port_b`. Host port numbering starts at 0, switch numbering at 1; interface names are `<node>-eth<port>` and must fit the kernel's 15-character limit, so a nine-character node name cannot use a three-digit port. Ports can be explicit; omitted ports use Mininet's allocation order. Duplicate names and ports, missing endpoints, self-links, and unknown fields are rejected.
+JSON object: `name`, optional `switch` and `ipv6_telemetry`, `nodes`, `links`, and `steps`. Nodes have `name` (1–9 ASCII letters, digits or underscores) and `kind` (`host` or `switch`). Links have endpoint names `a`, `b` and optional integer `port_a`, `port_b`. Host port numbering starts at 0, switch numbering at 1; interface names are `<node>-eth<port>` and must fit the kernel's 15-character limit, so a nine-character node name cannot use a three-digit port. Ports can be explicit; omitted ports use Mininet's allocation order. Duplicate names and ports, missing endpoints, self-links, and unknown fields are rejected.
 
 The scenario name must be 1–64 ASCII letters, digits, underscores or hyphens. FRR pathspaces are named `mnr-<scenario>-<node>`. For routing presets that start FRR through shell commands, the runner discovers daemon config files named `ospfd.conf`, `isisd.conf`, or `bgpd.conf` in the runtime pathspace under `/var/run/frr`.
 
@@ -126,6 +127,18 @@ establishment and zero drops. A ping from the second spoke to the first must
 succeed, fail during withdrawal, and succeed after restoration. The hub
 checks the second spoke's route and reachability throughout.
 
+### IPv6 anycast failover
+
+The D11 preset also runs directly without OVS. Use the same command with
+`/scenarios/d11-ipv6-anycast.json /runs/d11-001`. Two routers advertise
+`fd00:1::53/128` and a client behind `r1` initially reaches `srv1`.
+The fault withdraws the advertisement and static route on `r1`, then removes
+the address from `srv1`. The runner checks that `r2` no longer receives the
+prefix from `r1`, that `r1` forwards via `r2`, and that the client gets an
+IPv6 echo reply within 30 seconds of the withdrawal step.
+The client also checks IPv4 reachability before the fault, during failover,
+and after the local IPv6 route and advertisement are restored.
+
 ## Results
 
 `provenance.json` records the runner package version, UTC epoch milliseconds, the output of `date -u`, `uname -a`, `/usr/lib/frr/zebra -v`, `mnexec -v`, and `mnr --version`. Each command records stdout, stderr, exit code and an `ok`, `nonzero`, or `unavailable` status; unsupported version flags are not presented as versions. The runner and package versions describe the container image; `uname` reports the shared host kernel and the container's UTS-namespace hostname, not necessarily the host hostname. The clock is the container's view of the host clock.
@@ -146,3 +159,8 @@ The runner exits nonzero on invalid scenarios, failed steps, startup or teardown
 Configured capture produces `capture.pcap` and `capture.stderr` in the run directory. Tcpdump captures at most 4,096 packets with a 128-byte snap length (589,848 bytes at most for a classic PCAP) and a 240-second watchdog. An early capture exit fails the run. The `capture_ready` and `capture_stopped` events mark capture readiness and process exit, respectively. Read the recorded packets as an unprivileged user with `tcpdump -nn -tt -r /path/to/run/capture.pcap`.
 
 `telemetry.jsonl` contains timestamped per-node command samples: `timestamp_ms`, `node`, `probe`, `command`, `stdout_scope`, `exit_code`, `stdout`, and `stderr`. Host probes run inside the host's network namespace and are recorded raw (`stdout_scope: "raw"`). Switches share the container namespace, so their JSON IP probes are narrowed to the sampled switch's bridge and `<node>-eth*` interfaces (`stdout_scope: "node"`); records without the scoping field (for example blackhole routes) are retained, and non-JSON output falls back to raw. Recognized FRR pathspaces add neighbor and protocol-route probes. A failed probe emits a `telemetry_error` event and retains its output; a probe failure is visible but does not itself fail a scenario. Raw files in each recognized FRR pathspace (including configs and logs) are copied to `frr/` before network teardown. For historical log collection, configure FRR `log file` directives; stdout redirection alone does not capture daemonized logging.
+
+Set `"ipv6_telemetry": true` to collect Linux IPv6 routes (`ip_route6`)
+on every node and IPv6 unicast routes (`bgp_routes6`) on nodes running BGP.
+`ip_route6` uses the same interface scoping as `ip_route`. The option
+defaults to false. D11 enables it.

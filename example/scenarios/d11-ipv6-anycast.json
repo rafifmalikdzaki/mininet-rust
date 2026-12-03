@@ -1,0 +1,168 @@
+{
+  "name": "d11-ipv6-anycast",
+  "ipv6_telemetry": true,
+  "nodes": [
+    {
+      "name": "r1",
+      "kind": "host"
+    },
+    {
+      "name": "r2",
+      "kind": "host"
+    },
+    {
+      "name": "c1",
+      "kind": "host"
+    },
+    {
+      "name": "srv1",
+      "kind": "host"
+    },
+    {
+      "name": "srv2",
+      "kind": "host"
+    }
+  ],
+  "links": [
+    {
+      "a": "r1",
+      "b": "r2",
+      "port_a": 0,
+      "port_b": 0
+    },
+    {
+      "a": "r1",
+      "b": "c1",
+      "port_a": 1,
+      "port_b": 0
+    },
+    {
+      "a": "r1",
+      "b": "srv1",
+      "port_a": 2,
+      "port_b": 0
+    },
+    {
+      "a": "r2",
+      "b": "srv2",
+      "port_a": 1,
+      "port_b": 0
+    }
+  ],
+  "steps": [
+    {
+      "node": "r1",
+      "command": "set -e; ip link set lo up; sysctl -qw net.ipv4.ip_forward=1; sysctl -qw net.ipv6.conf.all.forwarding=1; ip -4 address flush dev r1-eth0; ip -4 address add 10.0.0.1/30 dev r1-eth0; ip -6 address add fd00:10::1/64 dev r1-eth0 nodad; ip link set r1-eth0 up; ip -4 address flush dev r1-eth1; ip -4 address add 192.0.2.1/24 dev r1-eth1; ip -6 address add fd00:11::1/64 dev r1-eth1 nodad; ip link set r1-eth1 up; ip -4 address flush dev r1-eth2; ip -6 address add fd00:12::1/64 dev r1-eth2 nodad; ip link set r1-eth2 up; ip -6 route add fd00:1::53/128 via fd00:12::2 dev r1-eth2 proto static"
+    },
+    {
+      "node": "r2",
+      "command": "set -e; ip link set lo up; sysctl -qw net.ipv4.ip_forward=1; sysctl -qw net.ipv6.conf.all.forwarding=1; ip -4 address flush dev r2-eth0; ip -4 address add 10.0.0.2/30 dev r2-eth0; ip -6 address add fd00:10::2/64 dev r2-eth0 nodad; ip link set r2-eth0 up; ip -4 address flush dev r2-eth1; ip -4 address add 198.51.100.1/24 dev r2-eth1; ip -6 address add fd00:22::1/64 dev r2-eth1 nodad; ip link set r2-eth1 up; ip -6 route add fd00:1::53/128 via fd00:22::2 dev r2-eth1 proto static"
+    },
+    {
+      "node": "c1",
+      "command": "set -e; ip -4 address flush dev c1-eth0; ip link set c1-eth0 up; ip -6 address add fd00:11::2/64 dev c1-eth0 nodad; ip -6 route add default via fd00:11::1; ip -4 address add 192.0.2.2/24 dev c1-eth0; ip -4 route add default via 192.0.2.1"
+    },
+    {
+      "node": "srv1",
+      "command": "set -e; ip -4 address flush dev srv1-eth0; ip link set srv1-eth0 up; ip -6 address add fd00:12::2/64 dev srv1-eth0 nodad; ip -6 route add default via fd00:12::1; ip link set lo up; ip -6 address add fd00:1::53/128 dev lo nodad"
+    },
+    {
+      "node": "srv2",
+      "command": "set -e; ip -4 address flush dev srv2-eth0; ip link set srv2-eth0 up; ip -6 address add fd00:22::2/64 dev srv2-eth0 nodad; ip -6 route add default via fd00:22::1; ip -4 address add 198.51.100.2/24 dev srv2-eth0; ip -4 route add default via 198.51.100.1; ip link set lo up; ip -6 address add fd00:1::53/128 dev lo nodad"
+    },
+    {
+      "node": "r1",
+      "frr": {
+        "protocol": "bgp",
+        "config": "frr/d11-ipv6-anycast/r1.conf"
+      }
+    },
+    {
+      "node": "r2",
+      "frr": {
+        "protocol": "bgp",
+        "config": "frr/d11-ipv6-anycast/r2.conf"
+      }
+    },
+    {
+      "node": "r1",
+      "command": "set -e; for peer in 10.0.0.2 fd00:10::2; do state=$(vtysh -N mnr-d11-ipv6-anycast-r1 -c \"show bgp neighbors $peer\"); printf '%s\\n' \"$state\"; printf '%s\\n' \"$state\" | grep -Fq \"BGP state = Established\"; done",
+      "timeout_secs": 5,
+      "retry_secs": 30
+    },
+    {
+      "node": "r1",
+      "command": "set -e; routes=$(vtysh -N mnr-d11-ipv6-anycast-r1 -c \"show bgp ipv6 unicast neighbors fd00:10::2 advertised-routes\"); printf '%s\\n' \"$routes\"; printf '%s\\n' \"$routes\" | grep -Fq fd00:1::53/128",
+      "timeout_secs": 5,
+      "retry_secs": 15
+    },
+    {
+      "node": "r2",
+      "command": "set -e; routes=$(vtysh -N mnr-d11-ipv6-anycast-r2 -c 'show bgp ipv6 unicast fd00:1::53/128'); printf '%s\\n' \"$routes\"; printf '%s\\n' \"$routes\" | grep -Fq 'Paths: (2 available'; printf '%s\\n' \"$routes\" | grep -Fq 'sourced, local, best'; printf '%s\\n' \"$routes\" | grep -Fq 'from fd00:10::1'",
+      "timeout_secs": 5,
+      "retry_secs": 15
+    },
+    {
+      "node": "r1",
+      "command": "set -e; route=$(ip -6 route get fd00:1::53 from fd00:11::2 iif r1-eth1); printf '%s\\n' \"$route\"; printf '%s\\n' \"$route\" | grep -Fq \"via fd00:12::2 dev r1-eth2\""
+    },
+    {
+      "node": "c1",
+      "command": "set -e; ping -6 -c 1 -W 1 fd00:1::53; ping -4 -c 1 -W 1 198.51.100.2",
+      "timeout_secs": 5,
+      "retry_secs": 10
+    },
+    {
+      "node": "r1",
+      "command": "set -e; cut -d ' ' -f1 /proc/uptime | tr -d . > /var/run/frr/mnr-d11-ipv6-anycast-r1/failover-start; vtysh -N mnr-d11-ipv6-anycast-r1 -c \"configure terminal\" -c \"router bgp 65011\" -c \"address-family ipv6 unicast\" -c \"no network fd00:1::53/128\"; ip -6 route del fd00:1::53/128 via fd00:12::2 dev r1-eth2 proto static"
+    },
+    {
+      "node": "srv1",
+      "command": "set -e; ip -6 address del fd00:1::53/128 dev lo; test -z \"$(ip -o -6 address show dev lo to fd00:1::53/128)\""
+    },
+    {
+      "node": "r1",
+      "command": "set -e; routes=$(ip -6 route show exact fd00:1::53/128); printf '%s\\n' \"$routes\"; printf '%s\\n' \"$routes\" | grep -Eq \"via .* dev r1-eth0 proto bgp\"; route=$(ip -6 route get fd00:1::53 from fd00:11::2 iif r1-eth1); printf '%s\\n' \"$route\"; printf '%s\\n' \"$route\" | grep -Fq \"dev r1-eth0\"",
+      "timeout_secs": 5,
+      "retry_secs": 30
+    },
+    {
+      "node": "r2",
+      "command": "set -e; routes=$(vtysh -N mnr-d11-ipv6-anycast-r2 -c 'show bgp ipv6 unicast fd00:1::53/128'); printf '%s\\n' \"$routes\"; printf '%s\\n' \"$routes\" | grep -Fq 'Paths: (1 available'; printf '%s\\n' \"$routes\" | grep -Fq 'sourced, local, best'",
+      "timeout_secs": 5,
+      "retry_secs": 10
+    },
+    {
+      "node": "c1",
+      "command": "set -e; ping -6 -c 1 -W 1 fd00:1::53; elapsed_cs=$(($(cut -d ' ' -f1 /proc/uptime | tr -d .) - $(cat /var/run/frr/mnr-d11-ipv6-anycast-r1/failover-start))); printf 'Anycast failover elapsed_ms=%s\\n' \"$((elapsed_cs * 10))\"; test \"$elapsed_cs\" -le 3000; ping -4 -c 1 -W 1 198.51.100.2",
+      "timeout_secs": 5,
+      "retry_secs": 30
+    },
+    {
+      "node": "srv1",
+      "command": "set -e; ip -6 address add fd00:1::53/128 dev lo nodad"
+    },
+    {
+      "node": "r1",
+      "command": "set -e; ip -6 route add fd00:1::53/128 via fd00:12::2 dev r1-eth2 proto static; vtysh -N mnr-d11-ipv6-anycast-r1 -c \"configure terminal\" -c \"router bgp 65011\" -c \"address-family ipv6 unicast\" -c \"network fd00:1::53/128\""
+    },
+    {
+      "node": "r1",
+      "command": "set -e; route=$(ip -6 route get fd00:1::53 from fd00:11::2 iif r1-eth1); printf '%s\\n' \"$route\"; printf '%s\\n' \"$route\" | grep -Fq \"via fd00:12::2 dev r1-eth2\"",
+      "timeout_secs": 5,
+      "retry_secs": 15
+    },
+    {
+      "node": "r2",
+      "command": "set -e; routes=$(vtysh -N mnr-d11-ipv6-anycast-r2 -c 'show bgp ipv6 unicast fd00:1::53/128'); printf '%s\\n' \"$routes\"; printf '%s\\n' \"$routes\" | grep -Fq 'Paths: (2 available'; printf '%s\\n' \"$routes\" | grep -Fq 'sourced, local, best'; printf '%s\\n' \"$routes\" | grep -Fq 'from fd00:10::1'",
+      "timeout_secs": 5,
+      "retry_secs": 15
+    },
+    {
+      "node": "c1",
+      "command": "set -e; ping -6 -c 1 -W 1 fd00:1::53; ping -4 -c 1 -W 1 198.51.100.2",
+      "timeout_secs": 5,
+      "retry_secs": 10
+    }
+  ]
+}

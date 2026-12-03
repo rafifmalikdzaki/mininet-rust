@@ -36,6 +36,8 @@ struct Scenario {
     /// explicitly for the legacy LinuxBridge scenarios.
     #[serde(default = "default_switch")]
     switch: String,
+    #[serde(default)]
+    ipv6_telemetry: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -440,6 +442,9 @@ fn sample(net: &Mininet, s: &Scenario, dir: &Path, routers: &FrrRouters<'_>) -> 
             ("ip_addr", "ip -j address"),
             ("ip_route", "ip -j route show table all"),
         ];
+        if s.ipv6_telemetry {
+            probes.push(("ip_route6", "ip -j -6 route show table all"));
+        }
         if has_daemon("ospfd") {
             probes.extend([
                 ("ospf_neighbor", "show ip ospf neighbor"),
@@ -457,6 +462,9 @@ fn sample(net: &Mininet, s: &Scenario, dir: &Path, routers: &FrrRouters<'_>) -> 
                 ("bgp_summary", "show bgp summary"),
                 ("bgp_routes", "show bgp ipv4 unicast"),
             ]);
+            if s.ipv6_telemetry {
+                probes.push(("bgp_routes6", "show bgp ipv6 unicast"));
+            }
         }
         for (probe, query) in probes {
             check_interrupted()?;
@@ -480,13 +488,14 @@ fn sample(net: &Mininet, s: &Scenario, dir: &Path, routers: &FrrRouters<'_>) -> 
             // must be narrowed to the sampled switch. Host probes already run
             // inside the host's namespace and must stay complete: scenarios may
             // create non-`<node>-eth` interfaces (gre, tun, bridges).
-            let filtered =
-                !n.node().in_namespace && matches!(probe, "ip_link" | "ip_addr" | "ip_route");
+            let filtered = !n.node().in_namespace;
             let (stdout, scoped) = match probe {
                 "ip_link" | "ip_addr" if filtered => {
                     scope_interfaces(&node.name, &output.stdout, "ifname")
                 }
-                "ip_route" if filtered => scope_interfaces(&node.name, &output.stdout, "dev"),
+                "ip_route" | "ip_route6" if filtered => {
+                    scope_interfaces(&node.name, &output.stdout, "dev")
+                }
                 _ => (output.stdout.clone(), false),
             };
             let record = json!({"timestamp_ms":timestamp(), "node":node.name, "probe":probe, "command":query,
@@ -936,6 +945,7 @@ mod tests {
         let scenario: Scenario =
             serde_json::from_str(include_str!("../scenarios/ospf-multi-area.json")).unwrap();
         validate(&scenario).unwrap();
+        assert!(!scenario.ipv6_telemetry);
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("scenarios");
         let routers: Vec<_> = scenario
             .steps
@@ -965,10 +975,32 @@ mod tests {
                     frr::Router::new(&scenario.name, &step.node, &source, &step.frr).unwrap();
                     Some(step.node.as_str())
                 }
-                Step::Command(_) => None,
+                Step::Command(_) | Step::Netem(_) => None,
             })
             .collect();
         assert_eq!(routers, ["hub", "sp1", "sp2"]);
+    }
+
+    #[test]
+    fn d11_opts_in_to_ipv6_telemetry_and_manages_both_bgp_routers() {
+        let scenario: Scenario =
+            serde_json::from_str(include_str!("../scenarios/d11-ipv6-anycast.json")).unwrap();
+        validate(&scenario).unwrap();
+        assert!(scenario.ipv6_telemetry);
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("scenarios");
+        let routers: Vec<_> = scenario
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::Frr(step) => {
+                    assert!(matches!(step.frr.protocol, frr::Protocol::Bgp));
+                    frr::Router::new(&scenario.name, &step.node, &source, &step.frr).unwrap();
+                    Some(step.node.as_str())
+                }
+                Step::Command(_) | Step::Netem(_) => None,
+            })
+            .collect();
+        assert_eq!(routers, ["r1", "r2"]);
     }
 
     #[test]

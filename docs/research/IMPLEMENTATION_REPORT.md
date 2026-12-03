@@ -502,7 +502,7 @@ The full status is maintained in `ROADMAP.md`. Summary:
 | D08 hub-spoke BGP | planned | default route, filters, no transit |
 | D09 torus | planned | generator, 16/36 routers, scale budget |
 | D10 service chain | planned | firewall/NAT policy matrix |
-| D11 IPv6 anycast | planned | OSPFv3/BGP, dual-stack failover |
+| D11 IPv6 anycast | implemented (reduced) | IPv4/IPv6 eBGP, withdrawal and restoration of an IPv6 anycast site |
 | D12 chaos | partial | signals, daemon kill, repeated cycles |
 
 Immediate next increments:
