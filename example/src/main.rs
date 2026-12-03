@@ -951,6 +951,27 @@ mod tests {
     }
 
     #[test]
+    fn accepts_d08_preset_and_its_relative_configs() {
+        let scenario: Scenario =
+            serde_json::from_str(include_str!("../scenarios/bgp-withdraw.json")).unwrap();
+        validate(&scenario).unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("scenarios");
+        let routers: Vec<_> = scenario
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::Frr(step) => {
+                    assert!(matches!(step.frr.protocol, frr::Protocol::Bgp));
+                    frr::Router::new(&scenario.name, &step.node, &source, &step.frr).unwrap();
+                    Some(step.node.as_str())
+                }
+                Step::Command(_) => None,
+            })
+            .collect();
+        assert_eq!(routers, ["hub", "sp1", "sp2"]);
+    }
+
+    #[test]
     fn typed_setup_does_not_accept_command_fields_or_other_protocols() {
         for step in [
             r#"{"node":"r1","frr":{"protocol":"ospf","config":"r1.conf"},"command":"true"}"#,

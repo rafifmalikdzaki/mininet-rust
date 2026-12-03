@@ -1,0 +1,163 @@
+{
+  "name": "bgp-withdraw",
+  "nodes": [
+    {
+      "name": "hub",
+      "kind": "host"
+    },
+    {
+      "name": "sp1",
+      "kind": "host"
+    },
+    {
+      "name": "sp2",
+      "kind": "host"
+    }
+  ],
+  "links": [
+    {
+      "a": "hub",
+      "b": "sp1",
+      "port_a": 0,
+      "port_b": 0
+    },
+    {
+      "a": "hub",
+      "b": "sp2",
+      "port_a": 1,
+      "port_b": 0
+    }
+  ],
+  "steps": [
+    {
+      "node": "hub",
+      "command": "set -e; ip link set lo up; ip addr add 198.18.41.254/32 dev lo; ip addr flush dev hub-eth0; ip addr add 198.18.40.1/30 dev hub-eth0; ip link set hub-eth0 up; ip addr flush dev hub-eth1; ip addr add 198.18.40.5/30 dev hub-eth1; ip link set hub-eth1 up; sysctl -qw net.ipv4.ip_forward=1"
+    },
+    {
+      "node": "sp1",
+      "command": "set -e; ip link set lo up; ip addr add 198.18.41.1/32 dev lo; ip addr flush dev sp1-eth0; ip addr add 198.18.40.2/30 dev sp1-eth0; ip link set sp1-eth0 up"
+    },
+    {
+      "node": "sp2",
+      "command": "set -e; ip link set lo up; ip addr add 198.18.41.2/32 dev lo; ip addr flush dev sp2-eth0; ip addr add 198.18.40.6/30 dev sp2-eth0; ip link set sp2-eth0 up"
+    },
+    {
+      "node": "hub",
+      "frr": {
+        "protocol": "bgp",
+        "config": "frr/bgp-withdraw/hub.conf"
+      }
+    },
+    {
+      "node": "sp1",
+      "frr": {
+        "protocol": "bgp",
+        "config": "frr/bgp-withdraw/sp1.conf"
+      }
+    },
+    {
+      "node": "sp2",
+      "frr": {
+        "protocol": "bgp",
+        "config": "frr/bgp-withdraw/sp2.conf"
+      }
+    },
+    {
+      "node": "hub",
+      "command": "set -eu; printf '%s\\n' 'Announced'; for peer in 198.18.40.2 198.18.40.6; do details=$(vtysh -N mnr-bgp-withdraw-hub -d bgpd -c \"show bgp neighbors $peer\"); printf '%s\\n' \"$details\" | grep -E '^(BGP neighbor is |  BGP state = |  Connections established )'; printf '%s\\n' \"$details\" | grep -Fq 'BGP state = Established'; printf '%s\\n' \"$details\" | grep -Fq 'Connections established 1; dropped 0'; done; rib=$(vtysh -N mnr-bgp-withdraw-hub -d bgpd -c 'show bgp ipv4 unicast'); printf '%s\\n' \"$rib\"; printf '%s\\n' \"$rib\" | awk -v prefix=198.18.41.2/32 -v neighbor=198.18.40.6 '$1 == \"*>\" && $2 == prefix && $3 == neighbor { found = 1 } END { exit !found }'; control=$(ip -4 route show exact 198.18.41.2/32 proto bgp); printf '%s\\n' \"$control\" | grep -F 'via 198.18.40.6 '; printf '%s\\n' \"$rib\" | awk -v prefix=198.18.41.1/32 -v neighbor=198.18.40.2 '$1 == \"*>\" && $2 == prefix && $3 == neighbor { found = 1 } END { exit !found }'; route=$(ip -4 route show exact 198.18.41.1/32 proto bgp); printf '%s\\n' \"$route\" | grep -F 'via 198.18.40.2 '",
+      "retry_secs": 30
+    },
+    {
+      "node": "hub",
+      "command": "set -eu; for peer in 198.18.40.2 198.18.40.6; do sent=$(vtysh -N mnr-bgp-withdraw-hub -d bgpd -c \"show bgp ipv4 unicast neighbors $peer advertised-routes\"); printf 'Advertised to %s:\\n%s\\n' \"$peer\" \"$sent\"; printf '%s\\n' \"$sent\" | grep -Fxq 'Originating default network 0.0.0.0/0'; if printf '%s\\n' \"$sent\" | grep -F -e '198.18.41.1/32' -e '198.18.41.2/32'; then exit 1; fi; done",
+      "retry_secs": 15
+    },
+    {
+      "node": "sp1",
+      "command": "set -eu; rib=$(vtysh -N mnr-bgp-withdraw-sp1 -d bgpd -c 'show bgp ipv4 unicast'); printf '%s\\n' \"$rib\"; printf '%s\\n' \"$rib\" | awk -v prefix=0.0.0.0/0 -v neighbor=198.18.40.1 '$1 == \"*>\" && $2 == prefix && $3 == neighbor { found = 1 } END { exit !found }'; if printf '%s\\n' \"$rib\" | grep -Fq '198.18.41.2/32'; then exit 1; fi; route=$(ip -4 route show exact 0.0.0.0/0 proto bgp); printf '%s\\n' \"$route\" | grep -F 'via 198.18.40.1 '; specific=$(ip -4 route show exact 198.18.41.2/32); test -z \"$specific\"; printf '%s\\n' '198.18.41.2/32 absent from BGP and kernel tables'",
+      "retry_secs": 15
+    },
+    {
+      "node": "sp2",
+      "command": "set -eu; rib=$(vtysh -N mnr-bgp-withdraw-sp2 -d bgpd -c 'show bgp ipv4 unicast'); printf '%s\\n' \"$rib\"; printf '%s\\n' \"$rib\" | awk -v prefix=0.0.0.0/0 -v neighbor=198.18.40.5 '$1 == \"*>\" && $2 == prefix && $3 == neighbor { found = 1 } END { exit !found }'; if printf '%s\\n' \"$rib\" | grep -Fq '198.18.41.1/32'; then exit 1; fi; route=$(ip -4 route show exact 0.0.0.0/0 proto bgp); printf '%s\\n' \"$route\" | grep -F 'via 198.18.40.5 '; specific=$(ip -4 route show exact 198.18.41.1/32); test -z \"$specific\"; printf '%s\\n' '198.18.41.1/32 absent from BGP and kernel tables'",
+      "retry_secs": 15
+    },
+    {
+      "node": "sp2",
+      "command": "ping -n -c 1 -W 2 -I 198.18.41.2 198.18.41.1",
+      "retry_secs": 10
+    },
+    {
+      "node": "hub",
+      "command": "ping -n -c 1 -W 2 -I 198.18.41.254 198.18.41.2",
+      "retry_secs": 10
+    },
+    {
+      "node": "sp1",
+      "command": "vtysh -N mnr-bgp-withdraw-sp1 -d bgpd -c 'configure terminal' -c 'router bgp 65001' -c 'address-family ipv4 unicast' -c 'no network 198.18.41.1/32'"
+    },
+    {
+      "node": "hub",
+      "command": "set -eu; printf '%s\\n' 'Withdrawn'; for peer in 198.18.40.2 198.18.40.6; do details=$(vtysh -N mnr-bgp-withdraw-hub -d bgpd -c \"show bgp neighbors $peer\"); printf '%s\\n' \"$details\" | grep -E '^(BGP neighbor is |  BGP state = |  Connections established )'; printf '%s\\n' \"$details\" | grep -Fq 'BGP state = Established'; printf '%s\\n' \"$details\" | grep -Fq 'Connections established 1; dropped 0'; done; rib=$(vtysh -N mnr-bgp-withdraw-hub -d bgpd -c 'show bgp ipv4 unicast'); printf '%s\\n' \"$rib\"; printf '%s\\n' \"$rib\" | awk -v prefix=198.18.41.2/32 -v neighbor=198.18.40.6 '$1 == \"*>\" && $2 == prefix && $3 == neighbor { found = 1 } END { exit !found }'; control=$(ip -4 route show exact 198.18.41.2/32 proto bgp); printf '%s\\n' \"$control\" | grep -F 'via 198.18.40.6 '; if printf '%s\\n' \"$rib\" | grep -Fq '198.18.41.1/32'; then exit 1; fi; route=$(ip -4 route show exact 198.18.41.1/32); test -z \"$route\"; printf '%s\\n' '198.18.41.1/32 absent from BGP and kernel tables'",
+      "retry_secs": 30
+    },
+    {
+      "node": "hub",
+      "command": "set -eu; for peer in 198.18.40.2 198.18.40.6; do sent=$(vtysh -N mnr-bgp-withdraw-hub -d bgpd -c \"show bgp ipv4 unicast neighbors $peer advertised-routes\"); printf 'Advertised to %s:\\n%s\\n' \"$peer\" \"$sent\"; printf '%s\\n' \"$sent\" | grep -Fxq 'Originating default network 0.0.0.0/0'; if printf '%s\\n' \"$sent\" | grep -F -e '198.18.41.1/32' -e '198.18.41.2/32'; then exit 1; fi; done",
+      "retry_secs": 15
+    },
+    {
+      "node": "sp1",
+      "command": "set -eu; rib=$(vtysh -N mnr-bgp-withdraw-sp1 -d bgpd -c 'show bgp ipv4 unicast'); printf '%s\\n' \"$rib\"; printf '%s\\n' \"$rib\" | awk -v prefix=0.0.0.0/0 -v neighbor=198.18.40.1 '$1 == \"*>\" && $2 == prefix && $3 == neighbor { found = 1 } END { exit !found }'; if printf '%s\\n' \"$rib\" | grep -Fq '198.18.41.2/32'; then exit 1; fi; route=$(ip -4 route show exact 0.0.0.0/0 proto bgp); printf '%s\\n' \"$route\" | grep -F 'via 198.18.40.1 '; specific=$(ip -4 route show exact 198.18.41.2/32); test -z \"$specific\"; printf '%s\\n' '198.18.41.2/32 absent from BGP and kernel tables'",
+      "retry_secs": 15
+    },
+    {
+      "node": "sp2",
+      "command": "set -eu; rib=$(vtysh -N mnr-bgp-withdraw-sp2 -d bgpd -c 'show bgp ipv4 unicast'); printf '%s\\n' \"$rib\"; printf '%s\\n' \"$rib\" | awk -v prefix=0.0.0.0/0 -v neighbor=198.18.40.5 '$1 == \"*>\" && $2 == prefix && $3 == neighbor { found = 1 } END { exit !found }'; if printf '%s\\n' \"$rib\" | grep -Fq '198.18.41.1/32'; then exit 1; fi; route=$(ip -4 route show exact 0.0.0.0/0 proto bgp); printf '%s\\n' \"$route\" | grep -F 'via 198.18.40.5 '; specific=$(ip -4 route show exact 198.18.41.1/32); test -z \"$specific\"; printf '%s\\n' '198.18.41.1/32 absent from BGP and kernel tables'",
+      "retry_secs": 15
+    },
+    {
+      "node": "sp2",
+      "command": "status=0; ping -n -c 1 -W 2 -I 198.18.41.2 198.18.41.1 || status=$?; test \"$status\" -eq 1"
+    },
+    {
+      "node": "hub",
+      "command": "ping -n -c 1 -W 2 -I 198.18.41.254 198.18.41.2",
+      "retry_secs": 10
+    },
+    {
+      "node": "sp1",
+      "command": "vtysh -N mnr-bgp-withdraw-sp1 -d bgpd -c 'configure terminal' -c 'router bgp 65001' -c 'address-family ipv4 unicast' -c 'network 198.18.41.1/32'"
+    },
+    {
+      "node": "hub",
+      "command": "set -eu; printf '%s\\n' 'Re-announced'; for peer in 198.18.40.2 198.18.40.6; do details=$(vtysh -N mnr-bgp-withdraw-hub -d bgpd -c \"show bgp neighbors $peer\"); printf '%s\\n' \"$details\" | grep -E '^(BGP neighbor is |  BGP state = |  Connections established )'; printf '%s\\n' \"$details\" | grep -Fq 'BGP state = Established'; printf '%s\\n' \"$details\" | grep -Fq 'Connections established 1; dropped 0'; done; rib=$(vtysh -N mnr-bgp-withdraw-hub -d bgpd -c 'show bgp ipv4 unicast'); printf '%s\\n' \"$rib\"; printf '%s\\n' \"$rib\" | awk -v prefix=198.18.41.2/32 -v neighbor=198.18.40.6 '$1 == \"*>\" && $2 == prefix && $3 == neighbor { found = 1 } END { exit !found }'; control=$(ip -4 route show exact 198.18.41.2/32 proto bgp); printf '%s\\n' \"$control\" | grep -F 'via 198.18.40.6 '; printf '%s\\n' \"$rib\" | awk -v prefix=198.18.41.1/32 -v neighbor=198.18.40.2 '$1 == \"*>\" && $2 == prefix && $3 == neighbor { found = 1 } END { exit !found }'; route=$(ip -4 route show exact 198.18.41.1/32 proto bgp); printf '%s\\n' \"$route\" | grep -F 'via 198.18.40.2 '",
+      "retry_secs": 30
+    },
+    {
+      "node": "hub",
+      "command": "set -eu; for peer in 198.18.40.2 198.18.40.6; do sent=$(vtysh -N mnr-bgp-withdraw-hub -d bgpd -c \"show bgp ipv4 unicast neighbors $peer advertised-routes\"); printf 'Advertised to %s:\\n%s\\n' \"$peer\" \"$sent\"; printf '%s\\n' \"$sent\" | grep -Fxq 'Originating default network 0.0.0.0/0'; if printf '%s\\n' \"$sent\" | grep -F -e '198.18.41.1/32' -e '198.18.41.2/32'; then exit 1; fi; done",
+      "retry_secs": 15
+    },
+    {
+      "node": "sp1",
+      "command": "set -eu; rib=$(vtysh -N mnr-bgp-withdraw-sp1 -d bgpd -c 'show bgp ipv4 unicast'); printf '%s\\n' \"$rib\"; printf '%s\\n' \"$rib\" | awk -v prefix=0.0.0.0/0 -v neighbor=198.18.40.1 '$1 == \"*>\" && $2 == prefix && $3 == neighbor { found = 1 } END { exit !found }'; if printf '%s\\n' \"$rib\" | grep -Fq '198.18.41.2/32'; then exit 1; fi; route=$(ip -4 route show exact 0.0.0.0/0 proto bgp); printf '%s\\n' \"$route\" | grep -F 'via 198.18.40.1 '; specific=$(ip -4 route show exact 198.18.41.2/32); test -z \"$specific\"; printf '%s\\n' '198.18.41.2/32 absent from BGP and kernel tables'",
+      "retry_secs": 15
+    },
+    {
+      "node": "sp2",
+      "command": "set -eu; rib=$(vtysh -N mnr-bgp-withdraw-sp2 -d bgpd -c 'show bgp ipv4 unicast'); printf '%s\\n' \"$rib\"; printf '%s\\n' \"$rib\" | awk -v prefix=0.0.0.0/0 -v neighbor=198.18.40.5 '$1 == \"*>\" && $2 == prefix && $3 == neighbor { found = 1 } END { exit !found }'; if printf '%s\\n' \"$rib\" | grep -Fq '198.18.41.1/32'; then exit 1; fi; route=$(ip -4 route show exact 0.0.0.0/0 proto bgp); printf '%s\\n' \"$route\" | grep -F 'via 198.18.40.5 '; specific=$(ip -4 route show exact 198.18.41.1/32); test -z \"$specific\"; printf '%s\\n' '198.18.41.1/32 absent from BGP and kernel tables'",
+      "retry_secs": 15
+    },
+    {
+      "node": "sp2",
+      "command": "ping -n -c 1 -W 2 -I 198.18.41.2 198.18.41.1",
+      "retry_secs": 10
+    },
+    {
+      "node": "hub",
+      "command": "ping -n -c 1 -W 2 -I 198.18.41.254 198.18.41.2",
+      "retry_secs": 10
+    }
+  ]
+}
