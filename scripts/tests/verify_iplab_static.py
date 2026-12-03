@@ -32,12 +32,12 @@ def checks():
                 f"ip -{family} route show default | grep -F 'default via {subnet}1 dev {host}-eth0'"
             )
             yield router, f"static-route-{router}-v{family}", (
-                f"ip -{family} route show exact {remote} proto static | "
-                f"grep -F '{remote} via {transit}{peer} dev {router}-eth1'"
+                f"ip -{family} route show exact {remote} | "
+                f"grep -F 'via {transit}{peer} dev {router}-eth1'"
             )
             table = "ip" if family == 4 else "ipv6"
             yield router, f"vtysh-routes-{router}-v{family}", (
-                f"vtysh -c 'show {table} route' | grep -F 'S>* {remote}' | "
+                f"vtysh -N mnr-static-lab-{router} -c 'show {table} route' | grep -F 'S>* {remote}' | "
                 f"grep -F 'via {transit}{peer}, {router}-eth1'"
             )
 
@@ -70,16 +70,16 @@ def checks():
             (6, f"2001:db8:{peer}::/64", f"2001:db8:10::{peer}"),
         ):
             yield router, f"restored-route-{router}-v{family}", (
-                f"ip -{family} route show exact {prefix} proto static | "
-                f"grep -F '{prefix} via {gateway} dev {router}-eth1'"
+                f"ip -{family} route show exact {prefix} | "
+                f"grep -F 'via {gateway} dev {router}-eth1'"
             )
         yield router, f"vtysh-interfaces-{router}", (
-            "state=$(vtysh -c 'show interface'); echo \"$state\"; "
+            f"state=$(vtysh -N mnr-static-lab-{router} -c 'show interface'); echo \"$state\"; "
             + "; ".join(f"echo \"$state\" | grep -F 'Interface {router}-eth{port} is up'"
                         for port in (0, 1))
         )
         yield router, f"vtysh-config-{router}", (
-            "config=$(vtysh -c 'show running-config'); echo \"$config\"; "
+            f"config=$(vtysh -N mnr-static-lab-{router} -c 'show running-config'); echo \"$config\"; "
             f"echo \"$config\" | grep -Fx 'ip route 192.168.{peer}.0/24 10.10.1.{peer}'; "
             f"echo \"$config\" | grep -Fx 'ipv6 route 2001:db8:{peer}::/64 2001:db8:10::{peer}'"
         )
@@ -97,6 +97,10 @@ def pings(phase):
             else:
                 assertion = (f"reply=$({command}); echo \"$reply\"; echo \"$reply\" | "
                              "grep -F '3 packets transmitted, 3 received'")
+            if phase == "restored":
+                # Zebra reinstalls routes asynchronously when both links are up.
+                assertion = (f"for attempt in 1 2 3 4 5; do echo attempt=$attempt; "
+                             f"if sh -ec {quote(assertion)}; then exit 0; fi; sleep 1; done; exit 1")
             yield f"h{side}", f"ping-{phase}-h{side}-v{family}", assertion
 
 

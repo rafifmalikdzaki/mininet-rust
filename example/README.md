@@ -156,7 +156,19 @@ An FRR setup step starts Zebra and one routing daemon on a host node. Place it a
 {"node":"r1","frr":{"protocol":"ospf","config":"frr/ospf-multi-area/cr1.conf"}}
 ```
 
-Use `ospf` or `bgp` as the protocol. The daemon-specific configuration must contain the matching `router ospf` or `router bgp` statement. The path is relative to the scenario JSON directory. Mount that directory when running a custom typed scenario so its config files are available. The runner checks all typed configs for readability and syntax before starting the scenario, then stages them under `/etc/frr/mnr-<scenario>-<node>/`. Each host accepts one FRR setup step, with a single attempt and optional `timeout_secs` (default 30). A successful setup means both daemons started and their sockets are ready. Use subsequent command steps to check protocol convergence.
+For `ospf` and `bgp`, the daemon-specific configuration must contain the matching `router ospf` or `router bgp` statement. The path is relative to the scenario JSON directory. Mount that directory when running a custom typed scenario so its config files are available. The runner checks all typed configs for readability and syntax before starting the scenario, then stages them under `/etc/frr/mnr-<scenario>-<node>/`. Each host accepts one FRR setup step, with a single attempt and optional `timeout_secs` (default 30). A successful setup means both daemons started and their sockets are ready. Use subsequent command steps to check protocol convergence.
+
+For static routing, supply typed routes inline. The runner starts Zebra and
+staticd in the router's namespace. Staticd retains the configured route and
+Zebra reinstalls it when the next hop becomes reachable after a link outage.
+
+```json
+{"node":"r1","frr":{"protocol":"static","routes":[{"network":"192.168.2.0","prefix_len":24,"next_hop":"10.10.1.2"}]}}
+```
+
+Use `vtysh -N mnr-static-lab-r1 -c 'show ip route'` for the static lesson's
+r1 terminal. The pathspace selects the router's VTY sockets in the shared
+container filesystem. The same convention applies to IPv6 and running-config queries.
 
 The runner owns the typed daemons and their config and runtime pathspaces. It stops the daemons on teardown, copies their logs and configs into `frr/<pathspace>/`, then removes the pathspaces, including after a detected partial start. To run the reduced D02 preset in rootless Podman without OVS, use the runner directly:
 
