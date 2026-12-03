@@ -64,9 +64,6 @@ impl StaticRoute {
             mn_netlink::validate_ifname(interface)?;
             return Ok(format!("{route} {interface}\n"));
         }
-        if matches!(self.next_hop, IpAddr::V6(ip) if ip.is_unicast_link_local()) {
-            return Err("an IPv6 link-local static FRR next hop requires an interface".into());
-        }
         Ok(format!("{route}\n"))
     }
 }
@@ -398,19 +395,17 @@ mod tests {
             "network": "2001:db8:2::",
             "prefix_len": 64,
             "next_hop": "fe80::2",
-            "interface": "r1-eth2",
         }))
         .unwrap();
         assert_eq!(
             route.frr_line().unwrap(),
+            "ipv6 route 2001:db8:2::/64 fe80::2\n"
+        );
+        route.interface = Some("r1-eth2".into());
+        assert_eq!(
+            route.frr_line().unwrap(),
             "ipv6 route 2001:db8:2::/64 fe80::2 r1-eth2\n"
         );
-        route.interface = None;
-        assert!(route
-            .frr_line()
-            .unwrap_err()
-            .to_string()
-            .contains("requires an interface"));
         route.interface = Some("r1-eth2\nend".into());
         assert!(route.frr_line().is_err());
     }
