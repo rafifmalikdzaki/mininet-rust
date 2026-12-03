@@ -193,6 +193,13 @@ addressing.
 **Purpose.** Classic campus or enterprise hierarchy, not a flat fabric. Tests
 area boundaries, summarization, VLANs, and north–south paths.
 
+**Implementation status.** The reduced `ospf-multi-area.json` preset uses
+two core routers, two area border routers, two area routers and two clients.
+It checks five point-to-point adjacencies across areas 0, 1 and 2, verifies
+both inter-area client prefixes, and pings between the clients in both
+directions. VLAN access, route summarization and redundant uplinks remain
+part of the full design below.
+
 ```text
         cr1 ========== cr2            OSPF area 0
         /  \           /  \

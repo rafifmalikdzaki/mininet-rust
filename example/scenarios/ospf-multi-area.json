@@ -1,0 +1,199 @@
+{
+  "name": "ospf-multi-area",
+  "nodes": [
+    {
+      "name": "cr1",
+      "kind": "host"
+    },
+    {
+      "name": "cr2",
+      "kind": "host"
+    },
+    {
+      "name": "abr1",
+      "kind": "host"
+    },
+    {
+      "name": "abr2",
+      "kind": "host"
+    },
+    {
+      "name": "ag1",
+      "kind": "host"
+    },
+    {
+      "name": "ag2",
+      "kind": "host"
+    },
+    {
+      "name": "h1",
+      "kind": "host"
+    },
+    {
+      "name": "h2",
+      "kind": "host"
+    }
+  ],
+  "links": [
+    {
+      "a": "cr1",
+      "b": "cr2",
+      "port_a": 0,
+      "port_b": 0
+    },
+    {
+      "a": "cr1",
+      "b": "abr1",
+      "port_a": 1,
+      "port_b": 0
+    },
+    {
+      "a": "cr2",
+      "b": "abr2",
+      "port_a": 1,
+      "port_b": 0
+    },
+    {
+      "a": "abr1",
+      "b": "ag1",
+      "port_a": 1,
+      "port_b": 0
+    },
+    {
+      "a": "abr2",
+      "b": "ag2",
+      "port_a": 1,
+      "port_b": 0
+    },
+    {
+      "a": "ag1",
+      "b": "h1",
+      "port_a": 1,
+      "port_b": 0
+    },
+    {
+      "a": "ag2",
+      "b": "h2",
+      "port_a": 1,
+      "port_b": 0
+    }
+  ],
+  "steps": [
+    {
+      "node": "cr1",
+      "command": "set -e; ip addr flush dev cr1-eth0; ip addr add 10.0.0.1/30 dev cr1-eth0; ip link set cr1-eth0 up; ip addr flush dev cr1-eth1; ip addr add 10.0.0.5/30 dev cr1-eth1; ip link set cr1-eth1 up; ip addr add 10.255.0.1/32 dev lo; ip link set lo up; sysctl -qw net.ipv4.ip_forward=1"
+    },
+    {
+      "node": "cr2",
+      "command": "set -e; ip addr flush dev cr2-eth0; ip addr add 10.0.0.2/30 dev cr2-eth0; ip link set cr2-eth0 up; ip addr flush dev cr2-eth1; ip addr add 10.0.0.9/30 dev cr2-eth1; ip link set cr2-eth1 up; ip addr add 10.255.0.2/32 dev lo; ip link set lo up; sysctl -qw net.ipv4.ip_forward=1"
+    },
+    {
+      "node": "abr1",
+      "command": "set -e; ip addr flush dev abr1-eth0; ip addr add 10.0.0.6/30 dev abr1-eth0; ip link set abr1-eth0 up; ip addr flush dev abr1-eth1; ip addr add 10.0.1.1/30 dev abr1-eth1; ip link set abr1-eth1 up; ip addr add 10.255.0.3/32 dev lo; ip link set lo up; sysctl -qw net.ipv4.ip_forward=1"
+    },
+    {
+      "node": "abr2",
+      "command": "set -e; ip addr flush dev abr2-eth0; ip addr add 10.0.0.10/30 dev abr2-eth0; ip link set abr2-eth0 up; ip addr flush dev abr2-eth1; ip addr add 10.0.2.1/30 dev abr2-eth1; ip link set abr2-eth1 up; ip addr add 10.255.0.4/32 dev lo; ip link set lo up; sysctl -qw net.ipv4.ip_forward=1"
+    },
+    {
+      "node": "ag1",
+      "command": "set -e; ip addr flush dev ag1-eth0; ip addr add 10.0.1.2/30 dev ag1-eth0; ip link set ag1-eth0 up; ip addr flush dev ag1-eth1; ip addr add 10.30.1.1/24 dev ag1-eth1; ip link set ag1-eth1 up; ip addr add 10.255.0.5/32 dev lo; ip link set lo up; sysctl -qw net.ipv4.ip_forward=1"
+    },
+    {
+      "node": "ag2",
+      "command": "set -e; ip addr flush dev ag2-eth0; ip addr add 10.0.2.2/30 dev ag2-eth0; ip link set ag2-eth0 up; ip addr flush dev ag2-eth1; ip addr add 10.30.2.1/24 dev ag2-eth1; ip link set ag2-eth1 up; ip addr add 10.255.0.6/32 dev lo; ip link set lo up; sysctl -qw net.ipv4.ip_forward=1"
+    },
+    {
+      "node": "h1",
+      "command": "set -e; ip addr flush dev h1-eth0; ip addr add 10.30.1.2/24 dev h1-eth0; ip link set h1-eth0 up; ip route replace default via 10.30.1.1"
+    },
+    {
+      "node": "h2",
+      "command": "set -e; ip addr flush dev h2-eth0; ip addr add 10.30.2.2/24 dev h2-eth0; ip link set h2-eth0 up; ip route replace default via 10.30.2.1"
+    },
+    {
+      "node": "cr1",
+      "frr": {
+        "protocol": "ospf",
+        "config": "frr/ospf-multi-area/cr1.conf"
+      }
+    },
+    {
+      "node": "cr2",
+      "frr": {
+        "protocol": "ospf",
+        "config": "frr/ospf-multi-area/cr2.conf"
+      }
+    },
+    {
+      "node": "abr1",
+      "frr": {
+        "protocol": "ospf",
+        "config": "frr/ospf-multi-area/abr1.conf"
+      }
+    },
+    {
+      "node": "abr2",
+      "frr": {
+        "protocol": "ospf",
+        "config": "frr/ospf-multi-area/abr2.conf"
+      }
+    },
+    {
+      "node": "ag1",
+      "frr": {
+        "protocol": "ospf",
+        "config": "frr/ospf-multi-area/ag1.conf"
+      }
+    },
+    {
+      "node": "ag2",
+      "frr": {
+        "protocol": "ospf",
+        "config": "frr/ospf-multi-area/ag2.conf"
+      }
+    },
+    {
+      "node": "cr1",
+      "command": "set -e; neighbors=$(vtysh -N mnr-ospf-multi-area-cr1 -c 'show ip ospf neighbor'); printf '%s\n' \"$neighbors\"; printf '%s\n' \"$neighbors\" | grep -Eq '^10\\.255\\.0\\.2[[:space:]].*Full/'; printf '%s\n' \"$neighbors\" | grep -Eq '^10\\.255\\.0\\.3[[:space:]].*Full/'",
+      "retry_secs": 30
+    },
+    {
+      "node": "cr2",
+      "command": "set -e; neighbors=$(vtysh -N mnr-ospf-multi-area-cr2 -c 'show ip ospf neighbor'); printf '%s\n' \"$neighbors\"; printf '%s\n' \"$neighbors\" | grep -Eq '^10\\.255\\.0\\.4[[:space:]].*Full/'",
+      "retry_secs": 30
+    },
+    {
+      "node": "abr1",
+      "command": "set -e; neighbors=$(vtysh -N mnr-ospf-multi-area-abr1 -c 'show ip ospf neighbor'); printf '%s\n' \"$neighbors\"; printf '%s\n' \"$neighbors\" | grep -Eq '^10\\.255\\.0\\.5[[:space:]].*Full/'",
+      "retry_secs": 30
+    },
+    {
+      "node": "abr2",
+      "command": "set -e; neighbors=$(vtysh -N mnr-ospf-multi-area-abr2 -c 'show ip ospf neighbor'); printf '%s\n' \"$neighbors\"; printf '%s\n' \"$neighbors\" | grep -Eq '^10\\.255\\.0\\.6[[:space:]].*Full/'",
+      "retry_secs": 30
+    },
+    {
+      "node": "ag1",
+      "command": "set -e; routes=$(vtysh -N mnr-ospf-multi-area-ag1 -c 'show ip ospf route'); printf '%s\n' \"$routes\"; printf '%s\n' \"$routes\" | grep -Eq '^N[[:space:]]+IA[[:space:]]+10\\.30\\.2\\.0/24[[:space:]]'",
+      "retry_secs": 30
+    },
+    {
+      "node": "ag2",
+      "command": "set -e; routes=$(vtysh -N mnr-ospf-multi-area-ag2 -c 'show ip ospf route'); printf '%s\n' \"$routes\"; printf '%s\n' \"$routes\" | grep -Eq '^N[[:space:]]+IA[[:space:]]+10\\.30\\.1\\.0/24[[:space:]]'",
+      "retry_secs": 30
+    },
+    {
+      "node": "h1",
+      "command": "ping -c 3 -W 1 10.30.2.2",
+      "expect_stdout": "3 received, 0%",
+      "retry_secs": 15
+    },
+    {
+      "node": "h2",
+      "command": "ping -c 3 -W 1 10.30.1.2",
+      "expect_stdout": "3 received, 0%",
+      "retry_secs": 15
+    }
+  ]
+}

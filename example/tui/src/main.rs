@@ -377,7 +377,10 @@ fn event_line(v: &Value) -> String {
             text(v, "exit_code"),
             text(v, "duration_ms"),
             text(v, "attempt"),
-            text(v, "command")
+            match v.get("frr") {
+                Some(frr) => format!("frr {} · {}", text(frr, "protocol"), text(frr, "config")),
+                None => text(v, "command"),
+            }
         ),
         "finish" => format!(
             "{}  FINISH  success={}  error={}",
