@@ -5,7 +5,9 @@ import unittest
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from import_iplab import convert
 from import_iplab_bgp import bgp_config
+from test_import_iplab import static_canvas
 
 
 CONFIG = """frr version 10.5.0
@@ -50,6 +52,18 @@ class BgpConfigTest(unittest.TestCase):
         expected = "".join(line for line in CONFIG.splitlines(keepends=True)
                            if not line.startswith(("frr version ", "service ", "!")))
         self.assertEqual(self.parse(CONFIG), expected)
+
+    def test_import_selects_inline_kernel_nexthops_after_starting_bgpd(self):
+        canvas = static_canvas()
+        router = canvas["topology"]["nodes"][1]
+        router.update(protocols=["BGP"], frr_config=CONFIG.replace(
+            "10.10.0.2", "192.0.2.2").replace("192.168.0.0/24", "192.0.2.0/24"))
+        scenario, _ = convert(canvas, "demo-replay", None, Path("demo.json"))
+        setup, forwarding = scenario["steps"][-2:]
+        self.assertEqual(setup["frr"]["protocol"], "bgp")
+        self.assertEqual(forwarding["node"], "r1")
+        self.assertIn("vtysh -N mnr-demo-replay-r1 -d zebra", forwarding["command"])
+        self.assertIn("no zebra nexthop kernel enable", forwarding["command"])
 
     def test_requires_ipv4(self):
         with self.assertRaisesRegex(ValueError, "BGP requires IPv4"):

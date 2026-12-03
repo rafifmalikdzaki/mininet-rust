@@ -495,6 +495,14 @@ def convert(definition, name, asset_root, output_path):
             sidecars[filename] = bgp_config(config, label, interfaces[name_router], families)
         relative = Path(f"{output_path.name}.frr") / filename
         steps.append({"node": name_router, "frr": {"protocol": protocol, "config": str(relative)}})
+        if protocol == "bgp":
+            # Inline Linux next hops follow FRR's ECMP changes across veth down/up.
+            # Reused kernel nexthop groups can retain the survivor after both peers return.
+            steps.append({
+                "node": name_router,
+                "command": f"vtysh -N mnr-{name}-{name_router} -d zebra "
+                           "-c 'configure terminal' -c 'no zebra nexthop kernel enable' -c end",
+            })
 
     scenario = {
         "name": name,
