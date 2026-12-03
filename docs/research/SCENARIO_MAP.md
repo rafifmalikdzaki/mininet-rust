@@ -70,7 +70,7 @@ ready-made scenario.
 | C2.2 | IS-IS adjacency | neighbor reaches `Up`; route installed; ping succeeds | preset passed (~36 s) |
 | C2.3 | eBGP | session `Established`; prefix exchanged; ping succeeds | preset passed (~5 s) |
 | C2.4 | IGP reconvergence after a ring cut | alternate path and no forwarding loop | `ring-isis` (single-link cut) |
-| C2.5 | BGP withdraw/re-announce | route removal and restoration, no stale best path | new scenario |
+| C2.5 | BGP withdraw/re-announce | established sessions; BGP and kernel route removal and restoration; correlated reachability | `bgp-withdraw` |
 | C2.6 | Protocol authentication / mismatch | bad key is rejected; adjacency never falsely reports success | new scenario |
 
 ### C3 — Segmentation and policy

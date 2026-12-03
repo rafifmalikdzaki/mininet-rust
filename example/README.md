@@ -37,6 +37,7 @@ Choose a file under `/scenarios/` in the container:
 | `ospf.json` | Two OSPF routers, adjacency, route installation and reachability |
 | `isis.json` | Two IS-IS routers, adjacency, route installation and reachability |
 | `bgp.json` | eBGP peering between two autonomous systems |
+| `bgp-withdraw.json` | Reduced D08 with default-only hub exports and in-session spoke prefix withdrawal and restoration |
 | `vlan.json` | Two VLANs with connectivity and isolation checks (legacy LinuxBridge) |
 | `vlan-ovs.json` | Same VLAN checks with real OVS access ports |
 | `multi-tenant-ovs.json` | Three sites/tenants on OVS, full isolation matrix |
@@ -100,6 +101,30 @@ Apply requires at least one of `delay_ms` (nonnegative integer milliseconds) or 
 The D07 netem preset captures a 20 ms delay and kernel qdisc readback, then applies 100% egress loss without lowering the link. It first checks loss of traffic bound to the impaired egress. It then applies 100% egress loss at the peer so that neither router receives IS-IS hellos over that link. It retries the alternate-path and loopback reachability checks for up to 75 seconds to allow for the adjacency hold timers. After clearing both qdiscs, it checks their absence, direct reachability, and return to the primary path.
 
 Steps may also have a unique `id` of 1–64 ASCII letters, digits, underscores or hyphens. The optional `capture` object names a host `node`, one of its linked interfaces (`interface`), and the IDs of two steps in execution order (`start_step` and `end_step`). The runner waits for tcpdump before the first start-step attempt and stops it after the successful end-step attempt or on failure or interruption. The `clos-ebgp` preset captures ICMP on `lf1-eth2` across the baseline, failover and recovery pings while the scenario takes `lf1-eth0` down and brings it back up.
+
+### BGP prefix withdrawal and restoration
+
+Run the router-only D08 preset directly under rootless Podman:
+
+```sh
+mkdir -p runs
+podman run --rm --init --privileged --network none \
+  --entrypoint /usr/local/bin/experiment-runner -v "$PWD/runs:/runs" \
+  mininet-research /scenarios/bgp-withdraw.json /runs/d08-001
+```
+
+The three routers peer over two veth links. Each spoke announces its own
+loopback prefix, and the hub advertises only a default route to each spoke.
+Both spokes can exchange traffic through the hub using that default. The
+preset checks the hub's advertised routes and both spokes' BGP and kernel
+tables for leaks of spoke-specific routes.
+
+The first spoke removes its `network 198.18.41.1/32` statement in the running
+FRR configuration and then restores it. The hub checks the selected BGP path
+and matching Linux route in all three phases. Both sessions must show one
+establishment and zero drops. A ping from the second spoke to the first must
+succeed, fail during withdrawal, and succeed after restoration. The hub
+checks the second spoke's route and reachability throughout.
 
 ## Results
 

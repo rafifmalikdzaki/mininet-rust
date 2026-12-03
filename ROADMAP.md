@@ -40,7 +40,7 @@ a benchmark, and a report.
 | D05 VXLAN overlay | planned | two-VTEP kernel VXLAN smoke, then tenant overlay |
 | D06 dual-homed links | **partial** — active-backup implemented | OVS LACP experiment; document reference platform |
 | D07 ring/chords | **implemented** — `ring-isis` | add two-link partition and convergence timing |
-| D08 hub-spoke BGP | planned | prefix filters, default route, no-transit assertion |
+| D08 hub-spoke BGP | **implemented (reduced)** — `bgp-withdraw` (2 spokes, default-only exports, prefix withdrawal and restoration) | add third spoke, server hosts, link failure and rejected-prefix checks |
 | D09 torus scale | planned | generator + 16/36-router runs, leak and timing budget |
 | D10 service chain | planned | firewall/NAT tenant policy matrix |
 | D11 IPv6 anycast | planned | OSPFv3/BGP, dual-stack, failover, IPv6 probes |
@@ -67,7 +67,9 @@ a benchmark, and a report.
    convergence timing.
 2. **D01 Clos eBGP** — implemented as `clos-ebgp` with 2 leaves/2 servers; expand
    to 4 leaves/8 servers and add leaf failure.
-3. **D08 hub-spoke BGP** — default route, prefix filter, no transit.
+3. **D08 hub-spoke BGP** — `bgp-withdraw` checks default-only route export and
+   withdrawal with both sessions up. Expand to three spokes and test link failures
+   and rejected announcements.
 4. **D02 three-tier OSPF** — areas, summaries, dual-homed aggregation.
 5. **D09 torus** — generated 4×4 then 6×6 fabric; scale and leak tests.
 
@@ -139,7 +141,7 @@ matrix can detect a misconfiguration, and per-VRF evidence is retained.
 
 ### 60 days
 
-- D02 three-tier and D08 hub-spoke;
+- D02 three-tier and D08 hub-spoke expansion;
 - D06b LACP support decision;
 - D10 service chain;
 - OVS telemetry and Loki ingestion;

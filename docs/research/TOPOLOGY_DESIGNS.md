@@ -65,9 +65,10 @@ earlier design and add routing, tenancy, or a link-failure model on top.
 | D12 | failure steps in the OVS and ring scenarios | partial |
 | D07 | `ring-isis.json`, `ring-isis-netem.json` | direct router links, link cut, and silent egress loss |
 | D03 | `vrf-lite.json` | implemented (reduced), Linux VRF isolation |
+| D08 | `bgp-withdraw.json` | implemented (reduced), default-only export and in-session prefix withdrawal |
 
-The remaining full D01 scale-out, D02, full D03, D05, D06b, and D08–D11 designs are
-specified below and tracked in `ROADMAP.md`.
+The remaining full D01 scale-out, D02, full D03, D05, D06b, full D08,
+and D09–D11 designs are specified below and tracked in `ROADMAP.md`.
 
 ---
 
@@ -470,20 +471,29 @@ filters, and prevention of transit leaks.
 | Nodes | 1 hub, 3 spokes, 3 server hosts |
 | Links | 3 router–router + 3 router–server = 6 |
 | Routing | eBGP; hub AS 65000, spokes AS 65001–65003 |
-| Policy | Hub advertises default only; spokes advertise their server prefix; no spoke-to-spoke transit |
+| Policy | Hub advertises default only; each spoke advertises its server prefix; spoke-to-spoke forwarding uses the hub's default advertisement |
 | Failure | Hub link down; only that spoke loses remote reachability |
 
 **Test plan.**
 
 1. **T2:** all three sessions `Established`.
 2. **T1:** spoke servers reach each other via hub.
-3. **T5:** remove the prefix filter; assert the hub does **not** re-advertise a
-   spoke prefix back to another spoke (no transit).
+3. **T5:** relax a receiving spoke's inbound filter and verify the hub still
+   exports only the default route to that spoke.
 4. **T4:** down one spoke–hub link; other spokes remain reachable.
 5. **T5b:** inject a bogus prefix; assert it is rejected by policy.
 
-**Acceptance.** Positive reachability 3/3; no transit route in any spoke;
-failure blast radius exactly one spoke.
+**Acceptance.** Positive reachability 3/3 through the hub, default-only
+advertisements from the hub, and link failure affecting exactly one spoke.
+
+**Implemented subset.** The `bgp-withdraw` preset uses one hub and two spokes,
+with router loopbacks as the destinations. It validates default-only export,
+then removes and restores one loopback announcement while both eBGP sessions
+stay established. The hub's BGP and kernel tables and the data-plane probes
+show the affected prefix disappearing and returning. The other spoke's route
+and hub-to-spoke reachability serve as controls. See the
+[runner guide](../../example/README.md#bgp-prefix-withdrawal-and-restoration)
+for the rootless command.
 
 **Feasibility.** High; small and fast.
 
