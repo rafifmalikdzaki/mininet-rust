@@ -108,6 +108,25 @@ class ImportIplabTest(unittest.TestCase):
         seed.unlink()
         self.reject("frr.conf", "--asset-root", self.root)
 
+    def test_ipv6_link_local_static_route_retains_the_connected_router_port(self):
+        topology = self.canvas["topology"]
+        host, router = topology["nodes"]
+        host["ipv6_gateway"] = "fe80::1"
+        router["frr_config"] = "ipv6 route 2001:db8:2::/64 fe80::2"
+        access = topology["links"][0]
+        other = copy.deepcopy(access)
+        other["id"] = "other-link"
+        for port, end in enumerate(other["ends"], 10):
+            end.update(port=port, interface_id=f"if-{port:012x}", ipv4="")
+        topology["links"].append(other)
+        for end, address in zip(access["ends"], ("fe80::2/64", "fe80::1/64")):
+            end["ipv6"] = address
+
+        self.assertEqual(self.result("convert")["steps"][2]["frr"]["routes"], [
+            {"network": "2001:db8:2::", "prefix_len": 64,
+             "next_hop": "fe80::2", "interface": "r1-eth2"},
+        ])
+
     def test_default_gateway_uses_lowest_numbered_host_port(self):
         topology = self.canvas["topology"]
         second = copy.deepcopy(topology["links"][0])

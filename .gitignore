@@ -21,3 +21,6 @@ trunk
 
 # Sphinx build output
 docs/_build/
+
+# Lean proof build artifacts
+/formal/lean/.lake/

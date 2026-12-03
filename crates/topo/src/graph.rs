@@ -7,14 +7,14 @@
 //! - `edge[src][dst]` and `edge[dst][src]` are the *same* dict
 //!   (`entry = self.edge[dst][src] = self.edge[src][dst]`), mapping
 //!   `key -> attr_dict`;
-//! - `add_edge` with `key=None` picks `max([0] + int keys) + 1`;
+//! - `add_edge` with `key=None` picks `max([0] + int keys) + 1` when it fits;
 //! - `edges_iter` iterates `edge` in insertion order but skips `src > dst`
 //!   (each undirected edge is reported once, from the lexically smaller end).
 //!
 //! Deviation: Python raises `KeyError`/`TypeError` on bad lookups; this port
 //! returns `None` (the convention used throughout `mn-util`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use crate::value::Attrs;
@@ -98,6 +98,23 @@ impl EdgeEntry {
     pub fn iter(&self) -> impl Iterator<Item = (&EdgeKey, &Attrs)> {
         self.items.iter().map(|(k, a)| (k, a))
     }
+
+    fn next_key(&self) -> EdgeKey {
+        let int_keys = || self.iter().filter_map(|(key, _)| key.as_int());
+        let max_int = int_keys().fold(0, i64::max);
+        if let Some(next) = max_int.checked_add(1) {
+            return EdgeKey::Int(next);
+        }
+
+        // The monotone key no longer fits. A fresh positive key still exists
+        // because the entry cannot hold all positive i64 values.
+        let occupied: HashSet<_> = int_keys().collect();
+        let mut next = 1;
+        while occupied.contains(&next) {
+            next += 1;
+        }
+        EdgeKey::Int(next)
+    }
 }
 
 /// Destination map for one `src`: insertion-ordered `dst -> entry` where the
@@ -142,7 +159,9 @@ impl MultiGraph {
 
     /// Port of `add_edge(src, dst, key=None, attr_dict=None, **attrs)`.
     /// Auto-assigns `key = max([0] + int keys of entry) + 1` when `key` is
-    /// `None` and returns the key used.
+    /// `None` and returns the key used. Negative integer keys are ignored by
+    /// the zero floor, matching the Python reference. When the next key exceeds
+    /// `i64::MAX`, the smallest unused positive key is used.
     pub fn add_edge(
         &mut self,
         src: &str,
@@ -189,18 +208,7 @@ impl MultiGraph {
             }
         }
         let entry = &mut self.entries[entry_idx];
-        // If no key, pick next ordinal number among the *int* keys
-        let key = match key {
-            Some(k) => k,
-            None => {
-                let max_int = entry
-                    .iter()
-                    .filter_map(|(k, _)| k.as_int())
-                    .max()
-                    .unwrap_or(0);
-                EdgeKey::Int(max_int + 1)
-            }
-        };
+        let key = key.unwrap_or_else(|| entry.next_key());
         entry.set(key.clone(), attrs);
         key
     }
@@ -394,6 +402,45 @@ mod tests {
         g.add_edge("a", "b", Some(EdgeKey::Str("x".into())), Attrs::new());
         let k = g.add_edge("a", "b", None, Attrs::new());
         assert_eq!(k, EdgeKey::Int(1), "no int keys -> max([0]) + 1 = 1");
+    }
+
+    #[test]
+    fn add_edge_auto_key_ignores_negative_int_keys() {
+        let mut g = MultiGraph::new();
+        g.add_edge("a", "b", Some(EdgeKey::Int(-1)), Attrs::new());
+        assert_eq!(
+            g.add_edge("a", "b", None, Attrs::new()),
+            EdgeKey::Int(1),
+            "Python max([0, -1]) + 1 = 1"
+        );
+
+        let mut all_negative = MultiGraph::new();
+        all_negative.add_edge("a", "b", Some(EdgeKey::Int(-5)), Attrs::new());
+        assert_eq!(
+            all_negative.add_edge("a", "b", None, Attrs::new()),
+            EdgeKey::Int(1),
+            "all-negative keys still floor at zero"
+        );
+    }
+
+    #[test]
+    fn add_edge_auto_uses_fresh_positive_gaps_at_the_integer_limit() {
+        let mut g = MultiGraph::new();
+        for key in [i64::MAX - 1, 1, 3, i64::MIN] {
+            g.add_edge("a", "b", Some(EdgeKey::Int(key)), Attrs::new());
+        }
+        for key in [i64::MAX, 2, 4] {
+            assert_eq!(g.add_edge("b", "a", None, Attrs::new()), EdgeKey::Int(key));
+        }
+        assert_eq!(g.get("a", "b").unwrap().len(), 7);
+    }
+
+    #[test]
+    fn self_loop_is_symmetric_and_yields_one_edge() {
+        let mut g = MultiGraph::new();
+        g.add_edge("c", "c", Some(EdgeKey::Int(1)), Attrs::new());
+        assert!(g.get("c", "c").is_some());
+        assert_eq!(g.edges(), vec![("c", "c")]);
     }
 
     #[test]

@@ -38,6 +38,8 @@ pub(crate) struct StaticRoute {
     network: IpAddr,
     prefix_len: u8,
     next_hop: IpAddr,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    interface: Option<String>,
 }
 
 impl StaticRoute {
@@ -54,10 +56,15 @@ impl StaticRoute {
         {
             return Err("invalid static FRR route prefix or next hop".into());
         }
-        Ok(format!(
-            "{protocol} route {}/{} {}\n",
+        let route = format!(
+            "{protocol} route {}/{} {}",
             self.network, self.prefix_len, self.next_hop
-        ))
+        );
+        if let Some(interface) = &self.interface {
+            mn_netlink::validate_ifname(interface)?;
+            return Ok(format!("{route} {interface}\n"));
+        }
+        Ok(format!("{route}\n"))
     }
 }
 
@@ -376,9 +383,31 @@ mod tests {
                 network: network.parse().unwrap(),
                 prefix_len,
                 next_hop: next_hop.parse().unwrap(),
+                interface: None,
             };
             assert!(route.frr_line().is_err());
         }
+    }
+
+    #[test]
+    fn scopes_ipv6_link_local_static_routes_to_an_interface() {
+        let mut route: StaticRoute = serde_json::from_value(serde_json::json!({
+            "network": "2001:db8:2::",
+            "prefix_len": 64,
+            "next_hop": "fe80::2",
+        }))
+        .unwrap();
+        assert_eq!(
+            route.frr_line().unwrap(),
+            "ipv6 route 2001:db8:2::/64 fe80::2\n"
+        );
+        route.interface = Some("r1-eth2".into());
+        assert_eq!(
+            route.frr_line().unwrap(),
+            "ipv6 route 2001:db8:2::/64 fe80::2 r1-eth2\n"
+        );
+        route.interface = Some("r1-eth2\nend".into());
+        assert!(route.frr_line().is_err());
     }
 
     #[test]
