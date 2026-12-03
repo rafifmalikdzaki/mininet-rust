@@ -10,7 +10,7 @@ The reference is IPLab commit `e7350122a5ea40490867be1294066708c4755336`. Its ca
 |---|---|---|
 | Execution | Extends Python Mininet with routers, services, and a classroom server. The Canvas builder renders a Python lab. | Creates the network in Rust. The experiment runner takes ordered steps and records command results, PCAPs, FRR state, and teardown evidence. |
 | Topology | Explicit node roles, stable node and interface IDs, per-endpoint ports and addresses, and optional VLANs, VRFs, and service attachments. | The scenario graph has hosts, switches, and explicit ports. Routers and services run in host namespaces. Configuration comes from typed steps or explicit commands. |
-| Routing | A router can select multiple FRR protocols and use a combined config and persistent seed files. | Managed setup starts Zebra with one OSPF or BGP daemon per host. Existing native experiments exercise dual-stack eBGP, route withdrawal, ECMP, and VRF isolation. |
+| Routing | A router can select multiple FRR protocols and use a combined config and persistent seed files. | Managed setup starts Zebra with staticd, ospfd, or bgpd per router. Existing native experiments exercise dual-stack eBGP, route withdrawal, ECMP, and VRF isolation. |
 | Product | Live browser topology, terminals, packet decoding, lesson authoring, publishing, and group-specific configuration copies. | CLI, topology TUI, run monitor, and MCP. Rootless Podman supports unattended experiments, fault scheduling, and reproducible run evidence. |
 
 The Rust scenario entry point is documented in `example/README.md`. [IPLab builder](https://github.com/mininet-iplab/mininet-iplab/blob/e7350122a5ea40490867be1294066708c4755336/mniplab/webserver/authoring_python.py)
@@ -63,6 +63,10 @@ Docker-image hosts are a separate IPLab capability. None of the 14 pinned defini
 
 Track each example as **inspectable**, **convertible**, or **live verified**. Keep the original definition and source revision alongside the generated native scenario and check results. Use the existing monitor and MCP where they already cover the user's workflow.
 
+## Verify compatibility against the catalog
+
+From the repository root, run `.agents/skills/verify/drive.py catalog --upstream ../mininet-iplab --evidence runs/iplab-catalog`. Use `all` with the current research image to replay each supported lesson under rootless Podman. The project-local `verify` skill documents the image build and the output layout. Each invocation requires a fresh evidence directory.
+
 ## Run the static compatibility pilot
 
 From the compatibility worktree with `experiment-runner` built, point the importer to a checkout of the pinned IPLab source:
@@ -77,7 +81,7 @@ python3 scripts/import_iplab.py convert "$iplab/examples/definitions/static-lab.
 target/debug/experiment-runner --validate runs/static-iplab.json
 ```
 
-The pilot emits a native scenario for the static host/router subset and reads static routes as data. It initializes the network from the seed snapshot. Interactive FRR configuration saves and per-group copies are later work. Use separate research steps to assert connectivity or inject a fault.
+The pilot emits a native scenario for the static host/router subset and reads static routes as data. It emits typed static routes for managed Zebra and staticd, which reinstall routes when a link returns. Use the router pathspace with vtysh, for example `vtysh -N mnr-static-lab-r1` on r1. Interactive FRR configuration saves and per-group copies are later work. Use separate research steps to assert connectivity or inject a fault.
 
 All 14 pinned definitions are inspectable. The static pilot validated four nodes and three links. A rootless replay passed all four directional IPv4 and IPv6 checks with 3/3 replies each. The container's post-run inventory showed zero remaining named network namespaces or veth interfaces.
 
@@ -112,7 +116,7 @@ git -C "$iplab" archive "$rev" LICENSE examples/definitions/ospf-lab.json \
 printf '%s\n' "$rev" > "$work/source/revision.txt"
 python3 scripts/import_iplab.py convert "$work/source/examples/definitions/ospf-lab.json" \
   --asset-root "$work/source" -o "$work/ospf-lab.json"
-python3 scripts/tests/verify_iplab_ospf.py "$work/ospf-lab.json" "$work/ospf-lab-verify.json"
+python3 scripts/tests/verify_iplab_ospf.py "$work/ospf-lab.json" "$work/ospf-lab-verify.json" --traceroute
 podman run --rm --network none -v "$work:/runs" \
   --entrypoint /usr/local/bin/experiment-runner "$image" --validate /runs/ospf-lab-verify.json
 podman run --rm --init --privileged --network none -v "$work:/runs" \
@@ -155,7 +159,7 @@ printf '%s\n' "$rev" > "$work/source/revision.txt"
 python3 scripts/import_iplab.py convert "$work/source/examples/definitions/bgp-path-lab.json" \
   --asset-root "$work/source" -o "$work/bgp-path-lab.json"
 python3 scripts/tests/verify_iplab_bgp_path.py \
-  "$work/bgp-path-lab.json" "$work/bgp-path-verify.json" --allow-frr84-recovery
+  "$work/bgp-path-lab.json" "$work/bgp-path-verify.json" --traceroute
 podman run --rm --init --privileged --network none -v "$work:/runs" \
   --entrypoint /bin/sh "$image" -ec '
     experiment-runner --validate /runs/bgp-path-verify.json
@@ -170,7 +174,7 @@ podman run --rm --init --privileged --network none -v "$work:/runs" \
     echo "BGP namespaces, veths, daemons and pathspaces cleaned"
     exit "$rc"
   '
-python3 scripts/tests/verify_iplab_bgp_path.py --check-run "$work/live"
+python3 scripts/tests/verify_iplab_bgp_path.py --check-run "$work/live" --traceroute
 ```
 
 The verifier checks all ten directional neighbor advertisements, both expected
@@ -181,10 +185,4 @@ then verifies reachability over the survivor and sends three pings for each of
 the eight ordered host pairs across the transit AS. The stock replay received
 three replies per pair and left no lab-owned interfaces or FRR processes.
 
-On the stock research image with FRR 8.4.4, Zebra can show both next hops
-after a link is restored while Linux still uses a stale group with just the
-survivor. The replay records both views before applying the opt-in workaround.
-If the Linux table still shows one next hop, the verifier temporarily shortens
-Zebra's nexthop group retention and toggles BGP multipath to rebuild the
-group. It then verifies both Linux next hops and restores the defaults.
-Omit `--allow-frr84-recovery` to require unassisted kernel recovery.
+Imported BGP routers configure Zebra to write inline kernel next hops. The strict replay checks that Linux restores both hops after the link comes up and returns to one hop after the policy reset. Earlier converted scenarios used kernel next-hop groups. On FRR 8.4.4 these could stay stale after Zebra converged. For those saved scenarios the helper retains `--allow-frr84-recovery`, which records and conditionally repairs the stale group during verification.
