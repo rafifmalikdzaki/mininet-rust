@@ -1,0 +1,275 @@
+{
+  "name": "vrf-lite-dns",
+  "nodes": [
+    {
+      "name": "p1",
+      "kind": "host"
+    },
+    {
+      "name": "p2",
+      "kind": "host"
+    },
+    {
+      "name": "a1",
+      "kind": "host"
+    },
+    {
+      "name": "a2",
+      "kind": "host"
+    },
+    {
+      "name": "b1",
+      "kind": "host"
+    },
+    {
+      "name": "b2",
+      "kind": "host"
+    },
+    {
+      "name": "dns",
+      "kind": "host"
+    }
+  ],
+  "links": [
+    {
+      "a": "p1",
+      "b": "a1",
+      "port_a": 0,
+      "port_b": 0
+    },
+    {
+      "a": "p1",
+      "b": "p2",
+      "port_a": 1,
+      "port_b": 1
+    },
+    {
+      "a": "p1",
+      "b": "b1",
+      "port_a": 2,
+      "port_b": 0
+    },
+    {
+      "a": "p1",
+      "b": "p2",
+      "port_a": 3,
+      "port_b": 3
+    },
+    {
+      "a": "p2",
+      "b": "a2",
+      "port_a": 0,
+      "port_b": 0
+    },
+    {
+      "a": "p2",
+      "b": "b2",
+      "port_a": 2,
+      "port_b": 0
+    },
+    {
+      "a": "p1",
+      "b": "dns",
+      "port_a": 4,
+      "port_b": 0
+    },
+    {
+      "a": "p1",
+      "b": "dns",
+      "port_a": 5,
+      "port_b": 1
+    }
+  ],
+  "steps": [
+    {
+      "node": "p1",
+      "command": "set -e; ip link add t1 type vrf table 101; ip link add t2 type vrf table 102; ip link set t1 up; ip link set t2 up; ip link set p1-eth0 master t1; ip link set p1-eth1 master t1; ip link set p1-eth2 master t2; ip link set p1-eth3 master t2; ip link set p1-eth0 up; ip link set p1-eth1 up; ip link set p1-eth2 up; ip link set p1-eth3 up; ip addr add 10.20.1.1/24 dev p1-eth0; ip addr add 10.20.12.1/30 dev p1-eth1; ip addr add 10.20.1.1/24 dev p1-eth2; ip addr add 10.20.12.1/30 dev p1-eth3; sysctl -qw net.ipv4.ip_forward=1; ip route add 10.20.2.0/24 via 10.20.12.2 dev p1-eth1 table 101; ip route add 10.20.2.0/24 via 10.20.12.2 dev p1-eth3 table 102",
+      "timeout_secs": 20
+    },
+    {
+      "node": "p2",
+      "command": "set -e; ip link add t1 type vrf table 101; ip link add t2 type vrf table 102; ip link set t1 up; ip link set t2 up; ip link set p2-eth0 master t1; ip link set p2-eth1 master t1; ip link set p2-eth2 master t2; ip link set p2-eth3 master t2; ip link set p2-eth0 up; ip link set p2-eth1 up; ip link set p2-eth2 up; ip link set p2-eth3 up; ip addr add 10.20.2.1/24 dev p2-eth0; ip addr add 10.20.12.2/30 dev p2-eth1; ip addr add 10.20.2.1/24 dev p2-eth2; ip addr add 10.20.12.2/30 dev p2-eth3; sysctl -qw net.ipv4.ip_forward=1; ip route add 10.20.1.0/24 via 10.20.12.1 dev p2-eth1 table 101; ip route add 10.20.1.0/24 via 10.20.12.1 dev p2-eth3 table 102",
+      "timeout_secs": 20
+    },
+    {
+      "node": "a1",
+      "command": "ip addr flush dev a1-eth0; ip addr add 10.20.1.2/24 dev a1-eth0; ip link set a1-eth0 up; ip route add default via 10.20.1.1",
+      "timeout_secs": 10
+    },
+    {
+      "node": "a2",
+      "command": "ip addr flush dev a2-eth0; ip addr add 10.20.2.2/24 dev a2-eth0; ip link set a2-eth0 up; ip route add default via 10.20.2.1",
+      "timeout_secs": 10
+    },
+    {
+      "node": "b1",
+      "command": "ip addr flush dev b1-eth0; ip addr add 10.20.1.3/24 dev b1-eth0; ip link set b1-eth0 up; ip route add default via 10.20.1.1",
+      "timeout_secs": 10
+    },
+    {
+      "node": "b2",
+      "command": "ip addr flush dev b2-eth0; ip addr add 10.20.2.3/24 dev b2-eth0; ip link set b2-eth0 up; ip route add default via 10.20.2.1",
+      "timeout_secs": 10
+    },
+    {
+      "node": "a1",
+      "command": "ping -c 1 -W 2 10.20.2.2",
+      "retry_secs": 30,
+      "timeout_secs": 5
+    },
+    {
+      "node": "b1",
+      "command": "ping -c 1 -W 2 10.20.2.3",
+      "retry_secs": 30,
+      "timeout_secs": 5
+    },
+    {
+      "node": "a1",
+      "command": "ping -c 1 -W 2 10.20.1.3; rc=$?; if [ \"$rc\" -ne 1 ]; then echo \"tenant A leaked to B (exit $rc)\" >&2; exit 1; fi",
+      "timeout_secs": 5
+    },
+    {
+      "node": "a1",
+      "command": "ping -c 1 -W 2 10.20.2.3; rc=$?; if [ \"$rc\" -ne 1 ]; then echo \"tenant A leaked to B service (exit $rc)\" >&2; exit 1; fi",
+      "timeout_secs": 5
+    },
+    {
+      "node": "b1",
+      "command": "ping -c 1 -W 2 10.20.1.2; rc=$?; if [ \"$rc\" -ne 1 ]; then echo \"tenant B leaked to A (exit $rc)\" >&2; exit 1; fi",
+      "timeout_secs": 5
+    },
+    {
+      "node": "p1",
+      "command": "ip route show table 101 | grep '10.20.2.0/24' && ip route show table 102 | grep '10.20.2.0/24'",
+      "timeout_secs": 5
+    },
+    {
+      "node": "p1",
+      "command": "set -e\nip link set p1-eth4 master t1\nip link set p1-eth5 master t2\nip addr add 10.99.1.1/30 dev p1-eth4\nip addr add 10.99.2.1/30 dev p1-eth5\nip link set p1-eth4 up\nip link set p1-eth5 up",
+      "timeout_secs": 5
+    },
+    {
+      "node": "p2",
+      "command": "set -e\n# Silently discard DNS traffic until a more-specific service route is installed.\nip route add blackhole 10.99.0.0/24 table 101\nip route add blackhole 10.99.0.0/24 table 102",
+      "timeout_secs": 5
+    },
+    {
+      "node": "dns",
+      "command": "set -e\nip addr flush dev dns-eth0\nip addr add 10.99.1.2/30 dev dns-eth0\nip addr add 10.99.2.2/30 dev dns-eth1\nip addr add 10.99.0.53/32 dev lo\nip link set dns-eth0 up\nip link set dns-eth1 up\nip link set lo up\nip route add 10.20.2.2/32 via 10.99.1.1 dev dns-eth0\nip route add 10.20.2.3/32 via 10.99.2.1 dev dns-eth1\nsysctl -qw net.ipv4.ip_forward=0\nip -4 route show\n\nmkdir -p /run/mnr-vrf-lite-dns\ncat > /run/mnr-vrf-lite-dns/named.conf <<'CONF'\noptions {\n    directory \"/run/mnr-vrf-lite-dns\";\n    listen-on { 10.99.0.53; };\n    listen-on-v6 { none; };\n    recursion no;\n    dnssec-validation no;\n    allow-transfer { none; };\n    notify no;\n    pid-file \"/run/mnr-vrf-lite-dns/named.pid\";\n};\ncontrols {};\nzone \"d03.test\" {\n    type primary;\n    file \"d03.test.zone\";\n};\nCONF\ncat > /run/mnr-vrf-lite-dns/d03.test.zone <<'ZONE'\n$TTL 60\n@ IN SOA ns.d03.test. hostmaster.d03.test. (1 60 60 3600 60)\n@ IN NS ns.d03.test.\nns IN A 10.99.0.53\ncatalog IN A 192.0.2.80\nZONE\nnamed-checkconf -z /run/mnr-vrf-lite-dns/named.conf\nnamed -g -n 1 -U 1 -c /run/mnr-vrf-lite-dns/named.conf </dev/null >/run/mnr-vrf-lite-dns/named.log 2>&1 &\n",
+      "timeout_secs": 15
+    },
+    {
+      "node": "dns",
+      "command": "set -e\nreply=$(LC_ALL=C dig -r -4 @10.99.0.53 catalog.d03.test. A +norecurse +ignore +tries=1 +timeout=1 +noall +comments +answer) || { rc=$?; cat /run/mnr-vrf-lite-dns/named.log >&2; exit \"$rc\"; }\nprintf '%s\\n' \"$reply\"\nprintf '%s\\n' \"$reply\" | grep -Fq 'status: NOERROR'\nprintf '%s\\n' \"$reply\" | grep -Eq '^;; flags: [^;]*[[:space:]]aa([[:space:]]|;)'\nprintf '%s\\n' \"$reply\" | grep -Fq 'ANSWER: 1,'\nprintf '%s\\n' \"$reply\" | grep -Eq '^catalog\\.d03\\.test\\.[[:space:]]+[0-9]+[[:space:]]+IN[[:space:]]+A[[:space:]]+192\\.0\\.2\\.80$'",
+      "timeout_secs": 5,
+      "retry_secs": 10
+    },
+    {
+      "node": "p1",
+      "command": "set -e\nroutes=$(ip -4 route show table all exact 10.99.0.53/32)\nif [ -n \"$routes\" ]; then printf '%s\\n' \"$routes\" >&2; exit 1; fi\nprintf '%s\\n' 'Before leak: p1 has no 10.99.0.53/32 route in any table'",
+      "timeout_secs": 5
+    },
+    {
+      "node": "p2",
+      "command": "set -e\nroutes=$(ip -4 route show table all exact 10.99.0.53/32)\nif [ -n \"$routes\" ]; then printf '%s\\n' \"$routes\" >&2; exit 1; fi\nprintf '%s\\n' 'Before leak: p2 has no 10.99.0.53/32 route in any table'",
+      "timeout_secs": 5
+    },
+    {
+      "node": "a2",
+      "command": "set -e\nrc=0\nreply=$(LC_ALL=C dig -r -4 -b 10.20.2.2 @10.99.0.53 catalog.d03.test. A +norecurse +ignore +tries=1 +timeout=1 2>&1) || rc=$?\nprintf '%s\\n' \"$reply\"\ntest \"$rc\" -eq 9\nprintf '%s\\n' \"$reply\" | grep -Fxq ';; communications error to 10.99.0.53#53: timed out'",
+      "timeout_secs": 5
+    },
+    {
+      "node": "b2",
+      "command": "set -e\nrc=0\nreply=$(LC_ALL=C dig -r -4 -b 10.20.2.3 @10.99.0.53 catalog.d03.test. A +norecurse +ignore +tries=1 +timeout=1 2>&1) || rc=$?\nprintf '%s\\n' \"$reply\"\ntest \"$rc\" -eq 9\nprintf '%s\\n' \"$reply\" | grep -Fxq ';; communications error to 10.99.0.53#53: timed out'",
+      "timeout_secs": 5
+    },
+    {
+      "node": "p1",
+      "command": "set -e\nip route add 10.99.0.53/32 via 10.99.1.2 dev p1-eth4 table 101\nip route add 10.99.0.53/32 via 10.99.2.2 dev p1-eth5 table 102\nip -4 route show table all exact 10.99.0.53/32",
+      "timeout_secs": 5
+    },
+    {
+      "node": "p2",
+      "command": "set -e\nip route add 10.99.0.53/32 via 10.20.12.1 dev p2-eth1 table 101\nip route add 10.99.0.53/32 via 10.20.12.1 dev p2-eth3 table 102\nip -4 route show table all exact 10.99.0.53/32",
+      "timeout_secs": 5
+    },
+    {
+      "node": "a2",
+      "command": "set -e\nreply=$(LC_ALL=C dig -r -4 -b 10.20.2.2 @10.99.0.53 catalog.d03.test. A +norecurse +ignore +tries=1 +timeout=1 +noall +comments +answer)\nprintf '%s\\n' \"$reply\"\nprintf '%s\\n' \"$reply\" | grep -Fq 'status: NOERROR'\nprintf '%s\\n' \"$reply\" | grep -Eq '^;; flags: [^;]*[[:space:]]aa([[:space:]]|;)'\nprintf '%s\\n' \"$reply\" | grep -Fq 'ANSWER: 1,'\nprintf '%s\\n' \"$reply\" | grep -Eq '^catalog\\.d03\\.test\\.[[:space:]]+[0-9]+[[:space:]]+IN[[:space:]]+A[[:space:]]+192\\.0\\.2\\.80$'",
+      "timeout_secs": 5
+    },
+    {
+      "node": "b2",
+      "command": "set -e\nreply=$(LC_ALL=C dig -r -4 -b 10.20.2.3 @10.99.0.53 catalog.d03.test. A +norecurse +ignore +tries=1 +timeout=1 +noall +comments +answer)\nprintf '%s\\n' \"$reply\"\nprintf '%s\\n' \"$reply\" | grep -Fq 'status: NOERROR'\nprintf '%s\\n' \"$reply\" | grep -Eq '^;; flags: [^;]*[[:space:]]aa([[:space:]]|;)'\nprintf '%s\\n' \"$reply\" | grep -Fq 'ANSWER: 1,'\nprintf '%s\\n' \"$reply\" | grep -Eq '^catalog\\.d03\\.test\\.[[:space:]]+[0-9]+[[:space:]]+IN[[:space:]]+A[[:space:]]+192\\.0\\.2\\.80$'",
+      "timeout_secs": 5
+    },
+    {
+      "node": "a1",
+      "command": "ping -c 1 -W 2 10.20.2.2",
+      "retry_secs": 30,
+      "timeout_secs": 5
+    },
+    {
+      "node": "b1",
+      "command": "ping -c 1 -W 2 10.20.2.3",
+      "retry_secs": 30,
+      "timeout_secs": 5
+    },
+    {
+      "node": "a1",
+      "command": "for peer in 10.20.1.3 10.20.2.3; do\n    rc=0\n    ping -c 1 -W 1 \"$peer\" || rc=$?\n    if [ \"$rc\" -ne 1 ]; then\n        printf 'Cross-tenant ping to %s returned exit %s\\n' \"$peer\" \"$rc\" >&2\n        exit 1\n    fi\ndone",
+      "timeout_secs": 5
+    },
+    {
+      "node": "a2",
+      "command": "for peer in 10.20.1.3 10.20.2.3; do\n    rc=0\n    ping -c 1 -W 1 \"$peer\" || rc=$?\n    if [ \"$rc\" -ne 1 ]; then\n        printf 'Cross-tenant ping to %s returned exit %s\\n' \"$peer\" \"$rc\" >&2\n        exit 1\n    fi\ndone",
+      "timeout_secs": 5
+    },
+    {
+      "node": "b1",
+      "command": "for peer in 10.20.1.2 10.20.2.2; do\n    rc=0\n    ping -c 1 -W 1 \"$peer\" || rc=$?\n    if [ \"$rc\" -ne 1 ]; then\n        printf 'Cross-tenant ping to %s returned exit %s\\n' \"$peer\" \"$rc\" >&2\n        exit 1\n    fi\ndone",
+      "timeout_secs": 5
+    },
+    {
+      "node": "b2",
+      "command": "for peer in 10.20.1.2 10.20.2.2; do\n    rc=0\n    ping -c 1 -W 1 \"$peer\" || rc=$?\n    if [ \"$rc\" -ne 1 ]; then\n        printf 'Cross-tenant ping to %s returned exit %s\\n' \"$peer\" \"$rc\" >&2\n        exit 1\n    fi\ndone",
+      "timeout_secs": 5
+    },
+    {
+      "node": "p2",
+      "command": "set -e\nip route del 10.99.0.53/32 table 101\nip route del 10.99.0.53/32 table 102",
+      "timeout_secs": 5
+    },
+    {
+      "node": "p1",
+      "command": "set -e\nip route del 10.99.0.53/32 table 101\nip route del 10.99.0.53/32 table 102",
+      "timeout_secs": 5
+    },
+    {
+      "node": "p1",
+      "command": "set -e\nroutes=$(ip -4 route show table all exact 10.99.0.53/32)\nif [ -n \"$routes\" ]; then printf '%s\\n' \"$routes\" >&2; exit 1; fi\nprintf '%s\\n' 'After withdrawal: p1 has no 10.99.0.53/32 route in any table'",
+      "timeout_secs": 5
+    },
+    {
+      "node": "p2",
+      "command": "set -e\nroutes=$(ip -4 route show table all exact 10.99.0.53/32)\nif [ -n \"$routes\" ]; then printf '%s\\n' \"$routes\" >&2; exit 1; fi\nprintf '%s\\n' 'After withdrawal: p2 has no 10.99.0.53/32 route in any table'",
+      "timeout_secs": 5
+    },
+    {
+      "node": "a2",
+      "command": "set -e\nrc=0\nreply=$(LC_ALL=C dig -r -4 -b 10.20.2.2 @10.99.0.53 catalog.d03.test. A +norecurse +ignore +tries=1 +timeout=1 2>&1) || rc=$?\nprintf '%s\\n' \"$reply\"\ntest \"$rc\" -eq 9\nprintf '%s\\n' \"$reply\" | grep -Fxq ';; communications error to 10.99.0.53#53: timed out'",
+      "timeout_secs": 5
+    },
+    {
+      "node": "b2",
+      "command": "set -e\nrc=0\nreply=$(LC_ALL=C dig -r -4 -b 10.20.2.3 @10.99.0.53 catalog.d03.test. A +norecurse +ignore +tries=1 +timeout=1 2>&1) || rc=$?\nprintf '%s\\n' \"$reply\"\ntest \"$rc\" -eq 9\nprintf '%s\\n' \"$reply\" | grep -Fxq ';; communications error to 10.99.0.53#53: timed out'",
+      "timeout_secs": 5
+    },
+    {
+      "node": "dns",
+      "command": "set -e\nreply=$(LC_ALL=C dig -r -4 @10.99.0.53 catalog.d03.test. A +norecurse +ignore +tries=1 +timeout=1 +noall +comments +answer) || { rc=$?; cat /run/mnr-vrf-lite-dns/named.log >&2; exit \"$rc\"; }\nprintf '%s\\n' \"$reply\"\nprintf '%s\\n' \"$reply\" | grep -Fq 'status: NOERROR'\nprintf '%s\\n' \"$reply\" | grep -Eq '^;; flags: [^;]*[[:space:]]aa([[:space:]]|;)'\nprintf '%s\\n' \"$reply\" | grep -Fq 'ANSWER: 1,'\nprintf '%s\\n' \"$reply\" | grep -Eq '^catalog\\.d03\\.test\\.[[:space:]]+[0-9]+[[:space:]]+IN[[:space:]]+A[[:space:]]+192\\.0\\.2\\.80$'",
+      "timeout_secs": 5
+    }
+  ]
+}

@@ -51,6 +51,7 @@ Choose a file under `/scenarios/` in the container:
 | `ospf-multi-area.json` | Reduced D02 with areas 0, 1 and 2, inter-area routes and bidirectional client reachability |
 | `d11-ipv6-anycast.json` | Reduced D11 with IPv4 and IPv6 eBGP sessions and two IPv6 anycast sites |
 | `vrf-lite.json` | Two PEs, two tenants, overlapping prefixes, VRF isolation |
+| `vrf-lite-dns.json` | VRF isolation with a shared authoritative DNS route added and withdrawn |
 | `multi-tenant.json` | Three sites and three isolated tenants using overlapping addresses |
 | `multi-tenant-fault.json` | Multi-tenant topology with trunk failure and recovery |
 
@@ -101,6 +102,39 @@ The broader validation report, scenario complexity map, research plans, and
 real-switch/rootless evidence live under `docs/research/` (built into the
 Sphinx docs as the “Research program” section). See `ROADMAP.md` for the next
 designs and benchmarks.
+
+### Shared DNS across VRFs
+
+`vrf-lite-dns.json` requires Linux VRF support on the host. It adds one BIND
+server to the two-tenant topology with a separate service link from each of
+`p1`'s VRFs. Clients `a2` (`10.20.2.2`) and `b2` (`10.20.2.3`) query
+`catalog.d03.test.` on `10.99.0.53`. Both must time out before installation and
+after withdrawal of the service `/32`, with no exact route on either PE. A
+blackhole route on `p2` silently drops traffic to the service subnet whenever
+the specific `/32` is absent. With the `/32` installed, both clients must receive
+one authoritative A record for `192.0.2.80`. The same-tenant cross-site pings pass
+and all eight ordered cross-tenant pings fail while DNS is reachable. The DNS
+server uses a local test zone with recursion disabled and a separate return
+route for each client.
+
+To verify the runner cleans up the DNS process, run the scenario and check
+inside the container before Podman removes it:
+
+```sh
+mkdir -p runs
+podman run --rm --init --privileged --network none -v "$PWD/runs:/runs" \
+  --entrypoint /bin/sh mininet-research -ec '
+    rc=0
+    /usr/local/bin/mininet-research-entrypoint.sh \
+      /scenarios/vrf-lite-dns.json /runs/vrf-lite-dns-001 || rc=$?
+    timeout 5s sh -c "while pgrep -x named >/dev/null; do sleep 0.1; done" || {
+      pgrep -ax named >&2
+      exit 1
+    }
+    echo "DNS teardown confirmed"
+    exit "$rc"
+  '
+```
 
 ## Scenario format
 
