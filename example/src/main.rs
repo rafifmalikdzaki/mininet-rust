@@ -644,7 +644,7 @@ fn execute_step<'a>(
     }
 }
 
-fn run(s: &Scenario, dir: &Path, hold_secs: u64, mut routers: FrrRouters<'_>) -> Result<()> {
+fn topology(s: &Scenario) -> Topo {
     let mut topo = Topo::new();
     for node in &s.nodes {
         match node.kind {
@@ -659,6 +659,16 @@ fn run(s: &Scenario, dir: &Path, hold_secs: u64, mut routers: FrrRouters<'_>) ->
     for l in &s.links {
         topo.add_link(&l.a, &l.b, l.port_a, l.port_b, None, Attrs::new());
     }
+    topo
+}
+
+fn run(
+    s: &Scenario,
+    topo: Topo,
+    dir: &Path,
+    hold_secs: u64,
+    mut routers: FrrRouters<'_>,
+) -> Result<()> {
     let options = MininetOptions {
         topo: Some(topo),
         build: false,
@@ -876,23 +886,28 @@ fn main() {
 }
 fn real_main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().collect();
-    if args.len() != 3 && args.len() != 5 {
-        return Err(
-            "usage: experiment-runner SCENARIO.json NEW_RUN_DIRECTORY [--hold-secs N]".into(),
-        );
-    }
-    let hold_secs = if args.len() == 5 {
-        if args[3] != "--hold-secs" {
-            return Err("expected --hold-secs N".into());
+    let (path, run_options) = match args.as_slice() {
+        [_, flag, path] if flag == "--validate" => (Path::new(path), None),
+        [_, path, dir] => (Path::new(path), Some((Path::new(dir), 0))),
+        [_, path, dir, flag, seconds] if path != "--validate" => {
+            if flag != "--hold-secs" {
+                return Err("expected --hold-secs N".into());
+            }
+            let hold_secs = seconds
+                .to_str()
+                .ok_or("invalid hold duration")?
+                .parse::<u64>()?;
+            (Path::new(path), Some((Path::new(dir), hold_secs)))
         }
-        args[4]
-            .to_str()
-            .ok_or("invalid hold duration")?
-            .parse::<u64>()?
-    } else {
-        0
+        _ => {
+            return Err(concat!(
+                "usage: experiment-runner SCENARIO.json NEW_RUN_DIRECTORY [--hold-secs N]\n",
+                "       experiment-runner --validate SCENARIO.json",
+            )
+            .into())
+        }
     };
-    let input = fs::read(&args[1])?;
+    let input = fs::read(path)?;
     let scenario: Scenario = serde_json::from_slice(&input)?;
     validate(&scenario)?;
     let mut routers = FrrRouters::new();
@@ -900,16 +915,22 @@ fn real_main() -> Result<()> {
         if let Step::Frr(step) = step {
             routers.insert(
                 &step.node,
-                frr::Router::new(
-                    &scenario.name,
-                    &step.node,
-                    parent_dir(Path::new(&args[1])),
-                    &step.frr,
-                )?,
+                frr::Router::new(&scenario.name, &step.node, parent_dir(path), &step.frr)?,
             );
         }
     }
-    let dir = Path::new(&args[2]);
+    let topo = topology(&scenario);
+    let Some((dir, hold_secs)) = run_options else {
+        println!(
+            "{}",
+            json!({
+                "scenario": scenario.name,
+                "nodes": topo.nodes(false).len(),
+                "links": topo.links(false, false, false).len(),
+            })
+        );
+        return Ok(());
+    };
     create_owned_dir(dir)?;
     create_owned_dir(&dir.join("steps"))?;
     write_artifact(&dir.join("scenario.json"), &input)?;
@@ -922,7 +943,7 @@ fn real_main() -> Result<()> {
         dir,
         json!({"event":"start", "timestamp_ms":timestamp(), "scenario":scenario.name}),
     )?;
-    let result = run(&scenario, dir, hold_secs, routers);
+    let result = run(&scenario, topo, dir, hold_secs, routers);
     event(
         dir,
         json!({"event":"finish", "timestamp_ms":timestamp(), "success":result.is_ok(), "error":result.as_ref().err().map(|e| e.to_string())}),

@@ -61,12 +61,53 @@ For a live read-only terminal, start a run with `--hold-secs 120`, then run
 second terminal. The [monitoring guide](monitoring/README.md) covers the
 optional Prometheus, Grafana, Alloy and Loki stack.
 
+### D09 routed torus
+
+Generate the 4×4 experiment and 6×6 scale preview from the repository root.
+Choose new output directories for each invocation.
+
+```sh
+python3 scripts/generate_torus.py 4 runs/torus-4x4-plan
+python3 scripts/generate_torus.py 6 runs/torus-6x6-plan
+cargo run -p experiment-runner -- --validate runs/torus-4x4-plan/scenario.json
+cargo run -p experiment-runner -- --validate runs/torus-6x6-plan/scenario.json
+```
+
+The 4×4 plan has 16 routers, 16 servers, and 48 links. The 6×6 plan has 36
+routers, 36 servers, and 108 links. Every router has one access link and four
+fabric links, including connections that wrap at the row and column edges.
+The generator writes one typed OSPF config per router under `frr/`, alongside
+the scenario.
+
+Use the runner entrypoint directly for the router-only 4×4 live experiment
+in rootless Podman. The image needs the current runner, FRR, and `mnexec`.
+
+```sh
+podman run --rm --init --privileged --network none \
+  --entrypoint /usr/local/bin/experiment-runner \
+  -v "$PWD/runs/torus-4x4-plan:/plan:ro" -v "$PWD/runs:/runs" \
+  mininet-research /plan/scenario.json /runs/torus-4x4-001
+```
+
+The scenario waits for four Full OSPF neighbors on `r00` and records the
+kernel route towards `s01`. It probes all 240 directional server pairs,
+cuts the east fabric link at `r00`, then checks for three Full neighbors and
+the new route via the west interface. It repeats all 240 probes. Look for
+`before` and `after` per-pair results and the two route checks in the step
+stdout files. Use the 6×6 plan for a count and configuration preview.
+
 The broader validation report, scenario complexity map, research plans, and
 real-switch/rootless evidence live under `docs/research/` (built into the
 Sphinx docs as the “Research program” section). See `ROADMAP.md` for the next
 designs and benchmarks.
 
 ## Scenario format
+
+Run `experiment-runner --validate SCENARIO.json` to read the scenario, check
+the topology and typed FRR config paths and protocol statements, and print
+the scenario name and node and link counts as JSON. This mode needs neither
+root nor FRR installed. The live runner checks FRR syntax during staging
+before starting the network and runs scenario commands in the network.
 
 JSON object: `name`, optional `switch` and `ipv6_telemetry`, `nodes`, `links`, and `steps`. Nodes have `name` (1–9 ASCII letters, digits or underscores) and `kind` (`host` or `switch`). Links have endpoint names `a`, `b` and optional integer `port_a`, `port_b`. Host port numbering starts at 0, switch numbering at 1; interface names are `<node>-eth<port>` and must fit the kernel's 15-character limit, so a nine-character node name cannot use a three-digit port. Ports can be explicit; omitted ports use Mininet's allocation order. Duplicate names and ports, missing endpoints, self-links, and unknown fields are rejected.
 
