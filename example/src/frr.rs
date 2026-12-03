@@ -1,8 +1,8 @@
 use crate::{Result, INTERRUPTED};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read};
-use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::Ordering;
@@ -133,10 +133,14 @@ impl Router {
         // Fail if the pathspace is already in use, and only clean up directories we create.
         fs::create_dir(&dir).map_err(|error| format!("create {}: {error}", dir.display()))?;
         let dir = self.config_dir.insert(dir);
-        fs::write(dir.join("zebra.conf"), format!("hostname {node}\n"))?;
-        fs::write(dir.join("vtysh.conf"), [])?;
+        write_config(
+            &dir.join("zebra.conf"),
+            format!("hostname {node}\n").as_bytes(),
+        )?;
+        write_config(&dir.join("vtysh.conf"), b"")?;
         let config = dir.join(format!("{}.conf", self.protocol.daemon()));
-        fs::write(&config, &self.config)?;
+        write_config(&config, self.config.as_bytes())?;
+        assign_frr_owner(dir)?;
         let check = Command::new("timeout")
             .arg("--kill-after=2s")
             .arg(format!("{timeout_secs}s"))
@@ -163,19 +167,17 @@ impl Router {
             .ok_or("FRR config was not staged")?;
         let start = Instant::now();
         let timeout = Duration::from_secs(timeout_secs);
-        fs::create_dir_all(RUNTIME_ROOT)?;
+        match fs::create_dir(RUNTIME_ROOT) {
+            // FRR drops root privileges and needs to traverse the new parent
+            // directory even when the caller uses a restrictive umask.
+            Ok(()) => fs::set_permissions(RUNTIME_ROOT, fs::Permissions::from_mode(0o755))?,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
         let dir = Path::new(RUNTIME_ROOT).join(&self.pathspace);
         fs::create_dir(&dir).map_err(|error| format!("create {}: {error}", dir.display()))?;
         let dir = self.runtime_dir.insert(dir);
-        let owner = Command::new("chown").arg("frr:frr").arg(&dir).output()?;
-        if !owner.status.success() {
-            return Err(format!(
-                "cannot set FRR owner of {}: {}",
-                dir.display(),
-                String::from_utf8_lossy(&owner.stderr),
-            )
-            .into());
-        }
+        assign_frr_owner(dir)?;
 
         for daemon in ["zebra", self.protocol.daemon()] {
             let log = File::create(dir.join(format!("{daemon}.log")))?;
@@ -272,6 +274,31 @@ fn is_socket(path: &Path) -> io::Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
     }
+}
+
+fn write_config(path: &Path, contents: &[u8]) -> io::Result<()> {
+    OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o640)
+        .open(path)?
+        .write_all(contents)
+}
+
+fn assign_frr_owner(path: &Path) -> Result<()> {
+    let owner = Command::new("chown")
+        .args(["-R", "frr:frr"])
+        .arg(path)
+        .output()?;
+    if !owner.status.success() {
+        return Err(format!(
+            "cannot set FRR owner of {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&owner.stderr),
+        )
+        .into());
+    }
+    Ok(())
 }
 
 fn stop_child(child: &mut Child) -> io::Result<()> {
