@@ -66,9 +66,9 @@ earlier design and add routing, tenancy, or a link-failure model on top.
 | D07 | `ring-isis.json`, `ring-isis-netem.json` | direct router links, link cut, and silent egress loss |
 | D03 | `vrf-lite.json` | implemented (reduced), Linux VRF isolation |
 | D08 | `bgp-withdraw.json` | implemented (reduced), default-only export and in-session prefix withdrawal |
+| D11 | `d11-ipv6-anycast.json` | implemented (reduced), dual-stack eBGP and IPv6 anycast withdrawal/recovery |
 
-The remaining full D01 scale-out, D02, full D03, D05, D06b, full D08,
-and D09–D11 designs are specified below and tracked in `ROADMAP.md`.
+The remaining full D01–D03, D08, and D11 designs and the planned D05, D06b, D09, and D10 designs are tracked in `ROADMAP.md`.
 
 ---
 
@@ -102,7 +102,7 @@ checked, not just one sampled pair.
 | OSPF | campus/enterprise hierarchy, areas | multi-area summarization, familiar | area design and ABR placement needed |
 | IS-IS | service-provider-style underlay, rings/torus | level hierarchy, fast convergence, address-family neutral | less familiar; NET planning |
 | eBGP | spine-leaf fabric, WAN, policy-heavy designs | explicit policy, AS-path control, ECMP | more configuration; policy mistakes can leak routes |
-| OSPFv3 / BGP for IPv6 | dual-stack designs | native IPv6 | telemetry probes currently IPv4-oriented |
+| OSPFv3 / BGP for IPv6 | dual-stack designs | native IPv6 | enable IPv6 telemetry for Linux and BGP routes |
 
 ## 3.2 Tenancy choices
 
@@ -580,8 +580,13 @@ container has iptables. This is the best design for “layers” beyond L3.
 **Acceptance.** Both address families work; anycast failover completes within
 the retry budget; no IPv4-only assumption leaks into assertions.
 
-**Feasibility.** Medium. FRR supports OSPFv3; the runner command layer can use
-`ping -6`/`ip -6`. The telemetry schema needs an IPv6 probe extension.
+**Implemented preset.** `d11-ipv6-anycast.json` uses five nodes with a single
+client behind `r1` and separate IPv4 and IPv6 eBGP sessions between sites.
+Each server owns `fd00:1::53/128` on its loopback. After withdrawing the
+route on `r1` and removing the address on `srv1`, the preset verifies forwarding
+via `r2` and a client echo reply within 30 seconds. It checks IPv4 reachability
+throughout the three phases and checks the restored path via `srv1`. The
+preset enables IPv6 kernel and BGP route probes.
 
 **Effort:** medium.
 
@@ -809,7 +814,6 @@ D12 is a fault-injection suite over the other scenarios, not a single JSON file.
 | No LACP on LinuxBridge | D06b | OVS or external switch |
 | Per-VRF FRR and shared-service leak unproven | D03 expansion | add FRR VRF instances and route-leak tests |
 | VXLAN kernel support unproven | D05 | minimal two-VTEP smoke test |
-| IPv4-oriented telemetry | D11 | add IPv6 probes |
 | No summary matrix artifact | all | generate machine-readable results |
 | No per-step continue/parallelism | scale | runner evolution |
 
