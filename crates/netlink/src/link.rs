@@ -110,22 +110,13 @@ impl Netlink {
     }
 
     /// Look up the kernel index of interface `name` (`ip link show dev <name>`).
-    ///
-    /// Note: a name-filtered `RTM_GETLINK` makes the kernel return an error
-    /// when the device does not exist, so we dump and filter in userspace
-    /// instead — `Ok(None)` means "no such interface".
     pub fn link_index(&self, name: &str) -> Result<Option<u32>> {
         self.run(self.link_index_async(name))
     }
 
     /// Async inner of [`link_index`](Self::link_index).
     pub(crate) async fn link_index_async(&self, name: &str) -> Result<Option<u32>> {
-        Ok(self
-            .link_list_async()
-            .await?
-            .into_iter()
-            .find(|l| l.name == name)
-            .map(|l| l.index))
+        Ok(self.link_get_async(name).await?.map(|link| link.index))
     }
 
     /// Full [`LinkInfo`] for `name`, or `None` if it does not exist.
@@ -135,11 +126,21 @@ impl Netlink {
 
     /// Async inner of [`link_get`](Self::link_get).
     pub(crate) async fn link_get_async(&self, name: &str) -> Result<Option<LinkInfo>> {
-        Ok(self
-            .link_list_async()
-            .await?
-            .into_iter()
-            .find(|l| l.name == name))
+        if validate_ifname(name).is_err() {
+            return Ok(None);
+        }
+        let mut result = self.handle.link().get().match_name(name).execute();
+        match result.next().await {
+            Some(Ok(message)) => {
+                let link = LinkInfo::from_message(&message);
+                Ok((link.name == name).then_some(link))
+            }
+            Some(Err(rtnetlink::Error::NetlinkError(err))) if err.raw_code() == -libc::ENODEV => {
+                Ok(None)
+            }
+            Some(Err(err)) => Err(err.into()),
+            None => Ok(None),
+        }
     }
 
     fn require_index(&self, name: &str) -> Result<u32> {

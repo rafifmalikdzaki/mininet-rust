@@ -171,6 +171,8 @@ mod tests {
         let nl = Netlink::new().unwrap();
         assert_eq!(nl.link_index("lo").unwrap(), Some(1));
         assert_eq!(nl.link_index("definitely-not-an-intf0").unwrap(), None);
+        let absent = format!("mnr-{:x}", std::process::id());
+        assert_eq!(nl.link_index(&absent).unwrap(), None);
     }
 
     #[test]
