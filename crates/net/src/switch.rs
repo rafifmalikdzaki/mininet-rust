@@ -30,7 +30,7 @@
 //!   properly (`true/1/yes`); Python's `customClass` would pass the raw
 //!   string, where even `'false'` is truthy.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ops::{Deref, DerefMut};
 
 use mn_node::{Controller, IVSSwitch, LinuxBridge, Node, OVSBridge, OVSSwitch, Switch, UserSwitch};
@@ -248,11 +248,7 @@ impl NetSwitch {
         }
     }
 
-    /// Port of `Switch.attach(intf)` with subclass dispatch — connect a data
-    /// port. In Python the veth pair exists from `Link.__init__` (build time),
-    /// so `Switch.start` enslaves/adds its ports there; the deferred Rust
-    /// lifecycle creates the veth in `Link::attach` (after `Switch.start`),
-    /// so `Mininet::start` calls this right after each `link.attach`.
+    /// Port of `Switch.attach(intf)` with subclass dispatch — connect a data port.
     pub fn attach(&mut self, intf: &str) -> Result<()> {
         match self {
             Self::Ovs(s) => Ok(s.attach(intf)?),
@@ -260,6 +256,28 @@ impl NetSwitch {
             Self::User(_) => Ok(()), // UserSwitch binds its ports at process start
             Self::Ivs(s) => Ok(s.attach(intf)?),
             Self::LxBr(s) => Ok(s.attach(intf)?),
+        }
+    }
+
+    /// Mutable OVS view for registering veth ends in one transaction per bridge.
+    pub(crate) fn ovs_mut(&mut self) -> Option<&mut OVSSwitch> {
+        match self {
+            Self::Ovs(s) => Some(s),
+            Self::Bridge(s) => Some(s.ovs_mut()),
+            _ => None,
+        }
+    }
+
+    /// Defer OVS registration of the veth ends that Mininet will create.
+    pub(crate) fn start_with_deferred_ports(
+        &mut self,
+        controllers: &[&Controller],
+        deferred_ports: &HashSet<&str>,
+    ) -> Result<()> {
+        match self {
+            Self::Ovs(s) => Ok(s.start_with_deferred_ports(controllers, deferred_ports)?),
+            Self::Bridge(s) => Ok(s.ovs_mut().start_with_deferred_ports(&[], deferred_ports)?),
+            _ => self.start(controllers),
         }
     }
 

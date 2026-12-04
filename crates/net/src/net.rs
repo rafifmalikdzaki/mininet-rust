@@ -17,7 +17,7 @@
 //! - [`Mininet::stop`] runs in reverse order with cleanup (link delete,
 //!   intf delete, terminate, netns delete) and always runs every step.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use mn_link::{intf_name, parse_link_spec, Link, LinkConfig, LinkOps};
 use mn_netlink::Netlink;
@@ -664,11 +664,21 @@ impl Mininet {
         eprintln!();
         eprintln!("*** Starting {} switches", self.switches.len());
         let controllers: Vec<&Controller> = self.controllers.values().collect();
+        let mut link_ports: HashMap<&str, HashSet<&str>> = HashMap::new();
+        for link in &self.links {
+            for (node, intf) in [(&link.node1, &link.intf1), (&link.node2, &link.intf2)] {
+                link_ports.entry(node).or_default().insert(&intf.name);
+            }
+        }
         let s_names: Vec<String> = self.switches.keys().map(str::to_string).collect();
         for name in &s_names {
             eprint!("{name} ");
             let s = self.switches.get_mut(name).expect("listed above");
-            s.start(&controllers)?;
+            if let Some(ports) = link_ports.get(name.as_str()) {
+                s.start_with_deferred_ports(&controllers, ports)?;
+            } else {
+                s.start(&controllers)?;
+            }
         }
         eprintln!();
         eprintln!("*** Starting {} hosts", self.hosts.len());
@@ -691,21 +701,32 @@ impl Mininet {
                 (n.to_string(), pid)
             })
             .collect();
+        let mut ovs_ports: HashMap<&str, Vec<&str>> = HashMap::new();
         for link in &mut self.links {
             let p1 = pids.get(&link.node1).copied().flatten();
             let p2 = pids.get(&link.node2).copied().flatten();
             link.attach(&ops, p1, p2).map_err(Error::Link)?;
-            // Python creates the veth pair in the Link constructor (build
-            // time), so Switch.start could already enslave its port. The
-            // deferred Rust lifecycle creates the veth here, after
-            // Switch.start — so attach the switch-side end now that it
-            // exists in the kernel.
             for (node, intf) in [(&link.node1, &link.intf1), (&link.node2, &link.intf2)] {
                 if let Some(sw) = self.switches.get_mut(node) {
-                    sw.attach(&intf.name)?;
+                    if sw.ovs_mut().is_some() {
+                        ovs_ports.entry(node).or_default().push(&intf.name);
+                    } else {
+                        sw.attach(&intf.name)?;
+                    }
                 }
             }
             eprint!(".");
+        }
+        // Register each OVS bridge's ports together once all its veth ends exist.
+        for name in &s_names {
+            if let Some(ports) = ovs_ports.get(name.as_str()) {
+                let ovs = self
+                    .switches
+                    .get_mut(name)
+                    .and_then(NetSwitch::ovs_mut)
+                    .expect("collected OVS ports");
+                ovs.attach_links(ports)?;
+            }
         }
         eprintln!();
         // Kernel-side host configuration. Python configures hosts in

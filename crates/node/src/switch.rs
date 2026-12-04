@@ -38,7 +38,7 @@
 //! - Python's `UserSwitch.dpidLen` is 12 (vs. `Switch.dpidLen` 16) — see
 //!   [`USER_DPID_LEN`] / [`default_dpid_len`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::net::IpAddr;
 use std::ops::{Deref, DerefMut};
@@ -49,7 +49,7 @@ use mn_link::Intf;
 use crate::controller::Controller;
 use crate::error::{Error, Result};
 use crate::mnexec::which;
-use crate::node::Node;
+use crate::node::{CmdOutput, Node};
 
 /// Datapath ID length in hex digits (`Switch.dpidLen`).
 pub const DPID_LEN: usize = 16;
@@ -62,6 +62,12 @@ pub const OVS_VSCTL: &str = "ovs-vsctl";
 
 /// The OpenFlow control binary used by `dpctl`.
 pub const OVS_OFCTL: &str = "ovs-ofctl";
+
+const MAX_OFPORT_REQUEST: u32 = 65_279;
+const PORTS_PER_VSCTL_TRANSACTION: usize = 128;
+const VSCTL_TRANSACTION_ARG_BYTES: usize = 16 * 1024;
+// OVSDB committed, but ovs-vswitchd failed to apply the transaction in time.
+const VSCTL_COMMITTED_UNAPPLIED: i32 = 65;
 
 // ---------------------------------------------------------------------
 // dpid derivation (Switch.defaultDpid)
@@ -862,12 +868,34 @@ impl OVSSwitch {
     }
 
     /// Run one `ovs-vsctl` argv now (substituting the configured binary).
-    fn run_vsctl(&mut self, argv: &[String]) -> Result<String> {
+    fn exec_vsctl(&mut self, argv: &[String]) -> Result<CmdOutput> {
         debug_assert_eq!(argv.first().map(String::as_str), Some(OVS_VSCTL));
         let mut argv = argv.to_vec();
         argv[0] = self.vsctl_bin.clone();
-        let out = self.switch.node_mut().pexec(&argv)?;
-        Ok(out.merged())
+        self.switch.node_mut().pexec(&argv)
+    }
+
+    fn vsctl_committed(&mut self, argv: &[String]) -> Result<bool> {
+        Ok(matches!(
+            self.exec_vsctl(argv)?.exit_code,
+            0 | VSCTL_COMMITTED_UNAPPLIED
+        ))
+    }
+
+    fn try_vsctl_transaction<'a>(
+        &mut self,
+        commands: impl IntoIterator<Item = &'a [String]>,
+    ) -> Result<bool> {
+        let mut transaction = vec![OVS_VSCTL.to_string()];
+        for argv in commands {
+            transaction.push("--".to_string());
+            transaction.extend(argv[1..].iter().cloned());
+        }
+        let arg_bytes: usize = transaction.iter().map(|arg| arg.len() + 1).sum();
+        if arg_bytes > VSCTL_TRANSACTION_ARG_BYTES {
+            return Ok(false);
+        }
+        self.vsctl_committed(&transaction)
     }
 
     /// Port of `OVSSwitch.vsctl`: run an `ovs-vsctl` command (or queue it
@@ -878,7 +906,7 @@ impl OVSSwitch {
             self.commands.push(argv.to_vec());
             return Ok(String::new());
         }
-        self.run_vsctl(argv)
+        Ok(self.exec_vsctl(argv)?.merged())
     }
 
     /// Port of `OVSSwitch.dpctl`: `ovs-ofctl <args[0]> <br> <args[1..]>`.
@@ -894,6 +922,51 @@ impl OVSSwitch {
         self.vsctl(&vsctl_add_port(&self.switch.name, intf, &[]))?;
         let _ = self.switch.node_mut().cmd(&format!("ifconfig {intf} up"));
         // TODO(8b): TCReapply — mn-link owns qdiscs.
+        Ok(())
+    }
+
+    /// Register link ends that Mininet has already created and configured.
+    /// Explicit batch mode retains the individual commands for `batch_startup`.
+    pub fn attach_links(&mut self, intfs: &[&str]) -> Result<()> {
+        let old = self.is_old_ovs();
+        for intfs in intfs.chunks(PORTS_PER_VSCTL_TRANSACTION) {
+            let ports: Vec<_> = intfs
+                .iter()
+                .map(|&intf| {
+                    let port = self
+                        .switch
+                        .node()
+                        .intf(Some(intf))
+                        .ok()
+                        .filter(|i| i.ip.is_none())
+                        .and_then(|i| i.port)
+                        .filter(|p| (1..=MAX_OFPORT_REQUEST).contains(p));
+                    let extra = intf_opts_args(intf, port, None, old);
+                    (
+                        intf,
+                        !extra.is_empty(),
+                        vsctl_add_port(&self.switch.name, intf, &extra),
+                    )
+                })
+                .collect();
+
+            if !self.batch
+                && ports.len() > 1
+                && self.try_vsctl_transaction(ports.iter().map(|(_, _, argv)| argv.as_slice()))?
+            {
+                continue;
+            }
+
+            // A rejected transaction must not prevent unrelated ports from
+            // attaching. Let OVS allocate a port if its requested setup fails.
+            for (intf, has_request, argv) in ports {
+                if self.batch {
+                    self.commands.push(argv);
+                } else if !self.vsctl_committed(&argv)? && has_request {
+                    self.vsctl(&vsctl_add_port(&self.switch.name, intf, &[]))?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -933,6 +1006,16 @@ impl OVSSwitch {
     /// Port of `OVSSwitch.start(controllers)` — start up a new OVS bridge
     /// using `ovs-vsctl` subprocess calls.
     pub fn start(&mut self, controllers: &[&Controller]) -> Result<()> {
+        self.start_with_deferred_ports(controllers, &HashSet::new())
+    }
+
+    /// Start the bridge and its registered data ports, deferring link ends
+    /// that Mininet will create and register later with [`Self::attach_links`].
+    pub fn start_with_deferred_ports(
+        &mut self,
+        controllers: &[&Controller],
+        deferred_ports: &HashSet<&str>,
+    ) -> Result<()> {
         if self.switch.in_namespace {
             return Err(Error::Other(format!(
                 "{}: OVS kernel switch does not work in a namespace",
@@ -943,10 +1026,6 @@ impl OVSSwitch {
         // by default_dpid_len, which validated it).
         let br = self.switch.name.clone();
         let old = self.is_old_ovs();
-        // Try to delete any existing bridge with the same name.
-        self.vsctl(&vsctl_del_br(&br, !old))?;
-        // Create the bridge.
-        self.vsctl(&vsctl_add_br(&br))?;
         // Bridge options: datapath-id (from default_dpid), fail_mode,
         // disable-in-band, datapath_type, protocols, stp, dp-desc.
         let opts = bridge_opts(
@@ -959,7 +1038,11 @@ impl OVSSwitch {
             &br,
             old,
         );
-        self.vsctl(&vsctl_set_bridge(&br, &opts))?;
+        let mut setup = vec![
+            vsctl_del_br(&br, !old),
+            vsctl_add_br(&br),
+            vsctl_set_bridge(&br, &opts),
+        ];
         // Controller entries: tcp:ip:port per controller, plus the passive
         // ptcp:<listenPort> when set.
         let mut targets: Vec<String> = controllers
@@ -970,7 +1053,25 @@ impl OVSSwitch {
             targets.push(ptcp_target(lp));
         }
         if !targets.is_empty() {
-            self.vsctl(&vsctl_set_controller(&br, &targets))?;
+            setup.push(vsctl_set_controller(&br, &targets));
+        }
+        if !self.batch
+            && !old
+            && !deferred_ports.is_empty()
+            && self.try_vsctl_transaction(setup[1..].iter().map(Vec::as_slice))?
+        {
+            self.switch.node_mut().mark_started();
+        } else {
+            // A bridge that already exists needs a separate delete to reset
+            // its datapath. A plain add-br in the transaction detects it.
+            for (index, argv) in setup.iter().enumerate() {
+                self.vsctl(argv)?;
+                if index == 1 && !self.batch {
+                    // OVS has no shell. Mark the bridge active for teardown
+                    // as soon as creation returns, before later setup can fail.
+                    self.switch.node_mut().mark_started();
+                }
+            }
         }
         // Add the data ports: interfaces with a port and no IP, with
         // ofport_request/patch opts (Python folds these into the one big
@@ -979,7 +1080,9 @@ impl OVSSwitch {
             .switch
             .intf_list()
             .iter()
-            .filter(|i| i.port.is_some() && i.ip.is_none())
+            .filter(|i| {
+                i.port.is_some() && i.ip.is_none() && !deferred_ports.contains(i.name.as_str())
+            })
             .map(|i| (i.name.clone(), i.port))
             .collect();
         for (intf, port) in ported {
@@ -997,7 +1100,7 @@ impl OVSSwitch {
         for sw in switches.iter_mut() {
             let cmds = std::mem::take(&mut sw.commands);
             for argv in cmds {
-                sw.run_vsctl(&argv)?;
+                sw.exec_vsctl(&argv)?;
             }
             sw.batch = false;
         }
@@ -1007,12 +1110,29 @@ impl OVSSwitch {
     /// Port of `OVSSwitch.stop`: `ovs-vsctl del-br <br>`, plus
     /// `ip link del <br>` for user datapaths, then delete interfaces.
     pub fn stop(&mut self, delete_intfs: bool) -> Result<()> {
-        let _ = self.vsctl(&vsctl_del_br(&self.switch.name, false));
+        let deletion = vsctl_del_br(&self.switch.name, !self.is_old_ovs());
+        if self.batch {
+            self.vsctl(&deletion)?;
+        } else {
+            let output = self.exec_vsctl(&deletion)?;
+            if !matches!(output.exit_code, 0 | VSCTL_COMMITTED_UNAPPLIED) {
+                return Err(Error::Other(format!(
+                    "{}: ovs-vsctl del-br failed (exit {}): {}",
+                    self.switch.name,
+                    output.exit_code,
+                    output.merged().trim()
+                )));
+            }
+        }
         if self.datapath == "user" {
             let name = self.switch.name.clone();
             let _ = self.switch.node_mut().cmd(&format!("ip link del {name}"));
         }
         self.switch.stop_with(delete_intfs);
+        // Clear the shell-less start marker without stopping a separately started shell.
+        if self.switch.node().started() && self.switch.node().pid().is_none() {
+            self.switch.node_mut().terminate()?;
+        }
         Ok(())
     }
 
@@ -2077,6 +2197,71 @@ mod tests {
     }
 
     #[test]
+    fn ovs_switch_defers_managed_ports_and_attaches_them_once() {
+        for old_ovs in [false, true] {
+            let mut s =
+                OVSSwitch::with_defaults("s1", None, "", None, false, BTreeMap::new()).unwrap();
+            s.batch = true;
+            s.set_ovs_version(if old_ovs { "1.9" } else { "3.1" });
+            for (name, port) in [
+                ("s1-data", 7),
+                ("s1-numbered", 8),
+                ("external", 9),
+                ("s1-zero", 0),
+                ("s1-too-high", 65_280),
+                ("s1-max", 65_279),
+            ] {
+                s.node_mut()
+                    .add_intf(Intf::new(name, "s1", Some(port)), Some(port))
+                    .unwrap();
+            }
+            s.node_mut()
+                .set_ip("10.0.0.1/8", 8, Some("s1-numbered"))
+                .unwrap();
+
+            let managed_ports = [
+                "s1-data",
+                "s1-numbered",
+                "unregistered",
+                "s1-zero",
+                "s1-too-high",
+                "s1-max",
+            ];
+            let deferred_ports = HashSet::from(managed_ports);
+            s.start_with_deferred_ports(&[], &deferred_ports).unwrap();
+            assert_eq!(s.commands.len(), 4);
+            assert_eq!(
+                s.commands[3],
+                vsctl_add_port(
+                    "s1",
+                    "external",
+                    &intf_opts_args("external", Some(9), None, old_ovs)
+                )
+            );
+            s.attach_links(&managed_ports).unwrap();
+            assert_eq!(
+                &s.commands[4..],
+                &[
+                    vsctl_add_port(
+                        "s1",
+                        "s1-data",
+                        &intf_opts_args("s1-data", Some(7), None, old_ovs)
+                    ),
+                    vsctl_add_port("s1", "s1-numbered", &[]),
+                    vsctl_add_port("s1", "unregistered", &[]),
+                    vsctl_add_port("s1", "s1-zero", &[]),
+                    vsctl_add_port("s1", "s1-too-high", &[]),
+                    vsctl_add_port(
+                        "s1",
+                        "s1-max",
+                        &intf_opts_args("s1-max", Some(65_279), None, old_ovs)
+                    ),
+                ]
+            );
+        }
+    }
+
+    #[test]
     fn ovs_bridge_forces_standalone_and_ignores_controllers() {
         let c = test_controller("c0", 6653);
         let mut b = OVSBridge::new(
@@ -2108,12 +2293,15 @@ mod tests {
     // ---- vsctl execution through a fake ovs-vsctl (non-root) ----
 
     /// Write a fake `ovs-vsctl` script that appends its args to `log`.
-    fn fake_vsctl(dir: &std::path::Path, log: &std::path::Path) -> String {
+    fn fake_vsctl(dir: &std::path::Path, log: &std::path::Path, script: &str) -> String {
         use std::os::unix::fs::PermissionsExt;
         let bin = dir.join("ovs-vsctl");
         std::fs::write(
             &bin,
-            format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\n", log.display()),
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n{script}\n",
+                log.display()
+            ),
         )
         .unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -2121,11 +2309,48 @@ mod tests {
     }
 
     #[test]
+    fn ovs_port_transactions_only_replay_rejected_commands() {
+        let dir = std::env::temp_dir().join(format!("mn-vsctl-ports-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("vsctl.log");
+        let mut s = OVSSwitch::with_defaults("s1", None, "", None, false, BTreeMap::new()).unwrap();
+        for (name, port) in [("s1-a", 7), ("s1-retry", 9)] {
+            s.node_mut()
+                .add_intf(Intf::new(name, "s1", Some(port)), Some(port))
+                .unwrap();
+        }
+
+        for status in [0, VSCTL_COMMITTED_UNAPPLIED, 1] {
+            let script = format!(
+                "if [ \"$1\" = -- ]; then exit {status}; fi\n\
+                 if [ \"$3\" = s1-retry ] && [ \"$#\" -gt 3 ]; then exit 1; fi"
+            );
+            s.set_vsctl_bin(&fake_vsctl(&dir, &log, &script));
+            s.attach_links(&["s1-a", "s1-retry"]).unwrap();
+            let logged = std::fs::read_to_string(&log).unwrap();
+            let mut expected = vec![
+                "-- add-port s1 s1-a -- set Interface s1-a ofport_request=7 \
+                 -- add-port s1 s1-retry -- set Interface s1-retry ofport_request=9",
+            ];
+            if status == 1 {
+                expected.extend([
+                    "add-port s1 s1-a -- set Interface s1-a ofport_request=7",
+                    "add-port s1 s1-retry -- set Interface s1-retry ofport_request=9",
+                    "add-port s1 s1-retry",
+                ]);
+            }
+            assert_eq!(logged.lines().collect::<Vec<_>>(), expected);
+            std::fs::remove_file(&log).unwrap();
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn vsctl_runs_subprocess_and_batch_startup_drains_queue() {
         let dir = std::env::temp_dir().join(format!("mn-vsctl-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let log = dir.join("vsctl.log");
-        let bin = fake_vsctl(&dir, &log);
+        let bin = fake_vsctl(&dir, &log, "");
 
         let mut s = OVSSwitch::with_defaults("s1", None, "", None, false, BTreeMap::new()).unwrap();
         s.set_vsctl_bin(&bin);
@@ -2146,7 +2371,7 @@ mod tests {
                 "add-br s1",
                 "add-port s1 s1-eth1",
                 "del-port s1 s1-eth1",
-                "del-br s1"
+                "--if-exists del-br s1"
             ]
         );
 
@@ -2178,6 +2403,17 @@ mod tests {
         );
         assert_eq!(queued, 4);
 
+        // A shell-less bridge can stop and restart with the same port model.
+        s2.start(&[]).unwrap();
+        assert!(s2.node().started());
+        s2.set_vsctl_bin(&fake_vsctl(&dir, &log, "exit 1"));
+        assert!(s2.stop(false).is_err());
+        assert!(s2.node().started());
+        s2.set_vsctl_bin(&fake_vsctl(&dir, &log, ""));
+        s2.stop(false).unwrap();
+        assert!(!s2.node().started());
+        assert_eq!(s2.node().intf(Some("s2-eth1")).unwrap().port, Some(1));
+
         // batch_shutdown issues one multi-del-br command and terminates.
         let mut s3 =
             OVSSwitch::with_defaults("s3", None, "", None, false, BTreeMap::new()).unwrap();
@@ -2190,6 +2426,28 @@ mod tests {
             .unwrap()
             .contains("del-br s2 -- --if-exists del-br s3"));
 
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ovs_bridge_replacement_deletes_in_a_separate_transaction() {
+        let dir = std::env::temp_dir().join(format!("mn-vsctl-replace-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("vsctl.log");
+        let bin = fake_vsctl(&dir, &log, "if [ \"$1\" = -- ]; then exit 1; fi");
+        let mut s = OVSSwitch::with_defaults("s1", None, "", None, false, BTreeMap::new()).unwrap();
+        s.set_vsctl_bin(&bin);
+        s.start_with_deferred_ports(&[], &HashSet::from(["s1-eth1"]))
+            .unwrap();
+        let logged = std::fs::read_to_string(&log).unwrap();
+        let mut calls = logged.lines();
+        assert!(calls
+            .next()
+            .unwrap()
+            .starts_with("-- add-br s1 -- set bridge s1 "));
+        assert_eq!(calls.next(), Some("--if-exists del-br s1"));
+        assert_eq!(calls.next(), Some("add-br s1"));
+        assert!(s.node().started());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
