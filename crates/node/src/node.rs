@@ -492,23 +492,29 @@ impl Node {
     /// (Python `startShell`'s `while True: data = self.read(1024); if
     /// data[-1] == chr(127): break`).
     fn wait_for_prompt(&mut self, timeout: Duration) -> Result<()> {
-        let deadline = Instant::now() + timeout;
+        let start = Instant::now();
         loop {
             if let Some(chunk) = self.read_shell_chunk()? {
                 if chunk.contains(crate::PROMPT_SENTINEL) {
                     self.pending.clear();
                     return Ok(());
                 }
+                if chunk.is_empty() {
+                    return Err(Error::Other(format!(
+                        "{}: shell exited before its first prompt",
+                        self.name
+                    )));
+                }
                 self.pending.push_str(&chunk);
             }
-            if Instant::now() >= deadline {
-                return Err(Error::TimedOut {
-                    cmd: "<shell prompt>".to_string(),
-                    timeout,
-                });
+            if !self.wait_for_shell_output(start, Some(timeout))? {
+                break;
             }
-            std::thread::sleep(Duration::from_millis(5));
         }
+        Err(Error::TimedOut {
+            cmd: "<shell prompt>".to_string(),
+            timeout,
+        })
     }
 
     /// Port of `Node.stop`: optionally delete interfaces, then terminate.
@@ -633,9 +639,8 @@ impl Node {
     // ------------------------------------------------------------------
 
     /// Read one non-blocking chunk from the shell's output pipe.
-    /// Returns `Ok(None)` on a would-block, `Ok(Some(""))`-like EOF is
-    /// signalled by an empty chunk flag: we return `Ok(None)` only for
-    /// WouldBlock and `Some(String)` otherwise (possibly empty on EOF).
+    /// An empty chunk signals EOF. A would-block or interrupted read
+    /// signals that the caller should wait for readiness and retry.
     fn read_shell_chunk(&mut self) -> Result<Option<String>> {
         let Some(file) = self.shell_out.as_ref() else {
             return Err(Error::NotRunning(self.name.clone()));
@@ -644,8 +649,57 @@ impl Node {
         match (&*file).read(&mut buf) {
             Ok(0) => Ok(Some(String::new())), // EOF: shell exited
             Ok(n) => Ok(Some(String::from_utf8_lossy(&buf[..n]).into_owned())),
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                Ok(None)
+            }
             Err(e) => Err(Error::Io(e)),
+        }
+    }
+
+    /// Wait for data or EOF on the output pipe, bounded by the original timeout.
+    fn wait_for_shell_output(&self, start: Instant, timeout: Option<Duration>) -> Result<bool> {
+        let file = self
+            .shell_out
+            .as_ref()
+            .ok_or_else(|| Error::NotRunning(self.name.clone()))?;
+        let mut poll_fd = libc::pollfd {
+            fd: file.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            let timeout_ms = if let Some(timeout) = timeout {
+                let remaining = timeout.saturating_sub(start.elapsed());
+                if remaining.is_zero() {
+                    return Ok(false);
+                }
+                // Round up so a sub-millisecond remainder does not become a busy loop.
+                remaining
+                    .as_nanos()
+                    .div_ceil(1_000_000)
+                    .min(i32::MAX as u128) as i32
+            } else {
+                -1
+            };
+            // SAFETY: poll_fd is a live stack allocation for one pollfd, and
+            // file owns the descriptor for the duration of this call.
+            let ready = unsafe { libc::poll(&mut poll_fd, 1, timeout_ms) };
+            if ready > 0 {
+                // A hangup can arrive with unread data. Let read drain the pipe
+                // and report EOF or an error on the next read.
+                return Ok(true);
+            }
+            if ready < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() != std::io::ErrorKind::Interrupted {
+                    return Err(Error::Io(error));
+                }
+            }
         }
     }
 
@@ -674,7 +728,7 @@ impl Node {
         if self.shell_out.is_none() {
             return Err(Error::NotRunning(self.name.clone()));
         }
-        let deadline = timeout.map(|t| Instant::now() + t);
+        let start = Instant::now();
         let mut acc = std::mem::take(&mut self.pending);
         loop {
             if let Some(chunk) = self.read_shell_chunk()? {
@@ -691,17 +745,14 @@ impl Node {
                     return Ok(acc);
                 }
             }
-            if let Some(deadline) = deadline {
-                if Instant::now() >= deadline {
-                    // Keep the partial output for a possible retry.
-                    self.pending = acc;
-                    return Err(Error::TimedOut {
-                        cmd: self.last_cmd.clone().unwrap_or_default(),
-                        timeout: timeout.expect("deadline implies Some"),
-                    });
-                }
+            if !self.wait_for_shell_output(start, timeout)? {
+                // Keep the partial output for a possible retry.
+                self.pending = acc;
+                return Err(Error::TimedOut {
+                    cmd: self.last_cmd.clone().unwrap_or_default(),
+                    timeout: timeout.expect("only a finite wait can time out"),
+                });
             }
-            std::thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -1296,6 +1347,50 @@ mod tests {
         assert_eq!(out.exit_code, 3);
         assert_eq!(out.stdout, "out\n");
         assert_eq!(out.stderr, "err\n");
+    }
+
+    #[test]
+    fn wait_output_keeps_partial_output_until_delayed_sentinel() {
+        let (read_end, mut write_end) = pipe_pair().unwrap();
+        set_nonblocking(&read_end).unwrap();
+        let mut node = Node::new("shell-pipe", false, BTreeMap::new());
+        node.shell_out = Some(read_end);
+        node.waiting = true;
+
+        write_end.write_all(b"first ").unwrap();
+        let error = node
+            .wait_output(Some(Duration::from_millis(5)))
+            .unwrap_err();
+        assert!(matches!(error, Error::TimedOut { .. }));
+        assert_eq!(node.pending, "first ");
+        assert!(node.is_waiting());
+
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            write_end.write_all(b"second\x7f").unwrap();
+        });
+        let output = node.wait_output(Some(Duration::from_secs(2))).unwrap();
+        writer.join().unwrap();
+        assert_eq!(output, "first second");
+        assert!(!node.is_waiting());
+    }
+
+    #[test]
+    fn wait_output_drains_the_pipe_on_hangup() {
+        let (read_end, mut write_end) = pipe_pair().unwrap();
+        set_nonblocking(&read_end).unwrap();
+        let mut node = Node::new("shell-pipe", false, BTreeMap::new());
+        node.shell_out = Some(read_end);
+        node.waiting = true;
+
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            write_end.write_all(b"final output").unwrap();
+        });
+        let output = node.wait_output(Some(Duration::from_secs(2))).unwrap();
+        writer.join().unwrap();
+        assert_eq!(output, "final output");
+        assert!(!node.is_waiting());
     }
 
     // ------------------------------------------------------------------
