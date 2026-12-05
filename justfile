@@ -147,6 +147,10 @@ container-smoke:
 proof:
     sh formal/check.sh
 
+# topology allocation proofs and bounded checks of the Rust implementation
+proof-topology: proof
+    cargo test --locked -p mn-topo --test port_model
+
 # --- docs / cleanup --------------------------------------------------------------
 
 # build the Sphinx docs under docs/_build

@@ -10,9 +10,9 @@ OVS, FRR, or the Rust translation.
 - `formal/lean/MnrProofs/EdgeKey.lean`: the automatic edge key is
   `max(0, existing int keys) + 1`, so it is positive and fresh. This includes the
   negative-key regression (`-1 -> 1`) that the old Rust code returned as `0`.
-- `formal/lean/MnrProofs/Ports.lean`: the automatic port scan returns a port not
-  already occupied or reserved by the opposite end of a self-link. Reciprocal
-  bindings are preserved in the insert-only model.
+- `formal/lean/MnrProofs/Ports.lean`: the automatic port scan returns the first
+  free port at or above its starting point. A self-link reservation counts as
+  occupied. Reciprocal bindings are preserved in the insert-only model.
 - `formal/lean/MnrProofs/Graph.lean`: undirected edge lookup is symmetric,
   including self-loops.
 - `formal/bend/*.bend`: an executable sign-magnitude edge-key model with Bend
@@ -52,6 +52,10 @@ the ambient Lean toolchain.
 ```sh
 just proof
 ```
+
+Use `just proof-topology` to run the proofs and the bounded Rust port-allocation
+check together. The [topology-ports skill](../.agents/skills/topology-ports/SKILL.md)
+maps the claims to code and describes the regression check.
 
 Equivalent commands:
 

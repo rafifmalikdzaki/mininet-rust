@@ -91,6 +91,27 @@ theorem nextFreeAux_fresh (occupied : List Port) :
 def nextFree (occupied : List Port) (start : Port) : Port :=
   nextFreeAux occupied (maxPort occupied + 1 - start) start
 
+theorem nextFreeAux_first (occupied : List Port) (fuel start : Port) :
+    start ≤ nextFreeAux occupied fuel start ∧
+      ∀ port, start ≤ port → port < nextFreeAux occupied fuel start → port ∈ occupied := by
+  induction fuel generalizing start with
+  | zero =>
+    change start ≤ start ∧ ∀ port, start ≤ port → port < start → port ∈ occupied
+    exact ⟨Nat.le_refl start, fun _ hlo hhi => (Nat.not_lt_of_ge hlo hhi).elim⟩
+  | succ fuel ih =>
+    simp only [nextFreeAux]
+    split
+    · rename_i hmem
+      obtain ⟨lower, skipped⟩ := ih (start + 1)
+      constructor
+      · exact Nat.le_trans (Nat.le_succ start) lower
+      · intro port hlo hhi
+        rcases Nat.eq_or_lt_of_le hlo with heq | hlt
+        · rw [← heq]
+          exact (mem_true_iff start occupied).mp hmem
+        · exact skipped port hlt hhi
+    · exact ⟨Nat.le_refl start, fun _ hlo hhi => (Nat.not_lt_of_ge hlo hhi).elim⟩
+
 theorem nextFree_fresh (occupied : List Port) (start : Port) :
     nextFree occupied start ∉ occupied := by
   unfold nextFree
@@ -106,6 +127,14 @@ theorem nextFree_fresh (occupied : List Port) (start : Port) :
     have hstart : maxPort occupied + 1 ≤ start := Nat.le_of_not_ge hle
     have : maxPort occupied + 1 ≤ maxPort occupied := Nat.le_trans hstart hle'
     exact Nat.not_succ_le_self (maxPort occupied) this
+
+/-- The result is free, and every candidate from the start to the result was occupied.
+    Include a self-link reservation in `occupied` to exclude it from the scan. -/
+theorem nextFree_first (occupied : List Port) (start : Port) :
+    start ≤ nextFree occupied start ∧ nextFree occupied start ∉ occupied ∧
+      ∀ port, start ≤ port → port < nextFree occupied start → port ∈ occupied := by
+  have scan := nextFreeAux_first occupied (maxPort occupied + 1 - start) start
+  exact ⟨scan.1, nextFree_fresh occupied start, scan.2⟩
 
 /-- A self-link reserves the opposite endpoint's port during an automatic scan. -/
 theorem nextFree_reserved (occupied : List Port) (start reserved : Port) :
