@@ -10,6 +10,8 @@ import re
 import sys
 
 from import_iplab_bgp import bgp_config
+from import_iplab_combined import loopback, split_config
+from import_iplab_gateway import convert_pinned_gateway
 from contextlib import ExitStack
 
 
@@ -31,10 +33,10 @@ CANVAS_FIELDS = {
 COMMON_NODE_FIELDS = {"id", "name", "type", "startup"}
 NODE_FIELDS = {
     "host": COMMON_NODE_FIELDS | {"ipv4_gateway", "ipv6_gateway"},
-    "switch": COMMON_NODE_FIELDS,
-    "router": COMMON_NODE_FIELDS | {"protocols", "fast_timers", "frr_config"},
+    "switch": COMMON_NODE_FIELDS | {"stp", "priority"},
+    "router": COMMON_NODE_FIELDS | {"protocols", "fast_timers", "frr_config", "nat", "subinterfaces"},
 }
-END_FIELDS = {"node_id", "interface_id", "port", "ipv4", "ipv6"}
+END_FIELDS = {"node_id", "interface_id", "port", "ipv4", "ipv6", "outside", "vlan"}
 
 
 def json_object(pairs):
@@ -126,6 +128,7 @@ def inspect(definition, example, catalog_path):
         if not isinstance(protocols, list) or not all(isinstance(p, str) for p in protocols):
             raise ValueError("node.protocols must be a list of strings")
         features.update(f"routing:{protocol.lower()}" for protocol in protocols)
+        features.update(f"node:{key}" for key in ("nat", "stp", "priority", "subinterfaces") if node.get(key))
         if node.get("startup"):
             features.add("startup-commands")
         if node.get("fast_timers"):
@@ -137,6 +140,7 @@ def inspect(definition, example, catalog_path):
     for link in links:
         features.update(f"link:{field}" for field in link.keys() - {"id", "ends"} if link[field])
         for end in link["ends"]:
+            features.update(f"end:{key}" for key in ("outside", "vlan") if end.get(key))
             features.update(f"end:{field}" for field in end.keys() - END_FIELDS if end[field])
     if definition.get("seeds"):
         features.add("frr-configuration")
@@ -301,7 +305,10 @@ def seed_directory(definition, asset_root):
     if asset_root is None:
         raise ValueError("shipped FRR seeds require an explicit --asset-root")
     root = asset_root.resolve(strict=True)
-    directory = (root / seed_path).resolve(strict=True)
+    directory = (root / seed_path).resolve()
+    if directory.is_relative_to(root) and not directory.exists() and not definition["persistent_config"]:
+        # Nonpersistent labs such as vlan-lab declare an empty, unshipped seed directory.
+        return None
     if not directory.is_relative_to(root) or not directory.is_dir():
         raise ValueError("seeds must resolve to a directory inside --asset-root")
     return directory
@@ -342,12 +349,11 @@ def convert_nodes(nodes):
         if name.lower() in names:
             raise ValueError(f"duplicate node name {name!r}")
         reject_extra(node, NODE_FIELDS[kind], f"{kind} {name}")
-        if node.get("startup", []) != []:
-            raise ValueError(f"node {name} uses unsupported startup commands")
+        loopback(node)
         if kind == "router":
             protocols = node.get("protocols", [])
             timers = node.get("fast_timers", False)
-            if protocols not in ([], ["OSPF"], ["BGP"]):
+            if protocols not in ([], ["OSPF"], ["BGP"], ["BGP", "OSPF"], ["OSPF", "BGP"]):
                 raise ValueError(f"router {name} uses unsupported dynamic routing protocols")
             if type(timers) is not bool or (timers and protocols != ["OSPF"]):
                 raise ValueError(f"router {name} uses unsupported fast_timers")
@@ -361,6 +367,7 @@ def convert_nodes(nodes):
 def convert_links(links, nodes, families):
     result = []
     interfaces = {node["name"]: {} for node in nodes.values()}
+    outside = {name: [] for name in interfaces}
     link_ids = set()
     interface_ids = set()
     for link in links:
@@ -398,12 +405,17 @@ def convert_links(links, nodes, families):
                 addresses[family] = parse_ip(value, family, label_ip, ipaddress.ip_interface)
             if addresses and nodes[node_id]["type"] == "switch":
                 raise ValueError(f"{label} gives a plain switch port an IP address")
+            mark = end.get("outside", False)
+            if type(mark) is not bool or (mark and (nodes[node_id]["type"] != "router" or 4 not in addresses)):
+                raise ValueError(f"{label}: NAT outside marking requires a boolean and an IPv4 router port")
+            if mark:
+                outside[name].append(device)
             interfaces[name][device] = addresses
             converted.update({side: name, f"port_{side}": port})
         if converted["a"] == converted["b"]:
             raise ValueError(f"link {link_id!r} cannot connect a node to itself")
         result.append(converted)
-    return result, interfaces
+    return result, interfaces, outside
 
 
 def validate_next_hop(family, gateway, interfaces, label):
@@ -417,15 +429,133 @@ def validate_next_hop(family, gateway, interfaces, label):
     return candidates[0]
 
 
-def configure_node(node, interfaces, families):
+def nat_commands(node, interfaces, outside):
+    """Emit namespace-local IPv4 translation rules in IPLab precedence order."""
+    label = f"router {node['name']} NAT"
+    entries = records(node.get("nat", []), label)
+    if entries and len(outside) != 1:
+        raise ValueError(f"{label}: explicit mappings require exactly one outside port")
+    static, forwards = [], []
+    inside_ports = {dev: ips for dev, ips in interfaces.items() if dev not in outside}
+    for entry in entries:
+        kind = entry.get("kind")
+        inside = parse_ip(entry.get("inside"), 4, label, ipaddress.ip_address)
+        validate_next_hop(4, inside, inside_ports, label)
+        dev = outside[0]
+        if kind == "static":
+            reject_extra(entry, {"kind", "inside", "outside"}, label)
+            mapped = parse_ip(entry.get("outside"), 4, label, ipaddress.ip_address)
+            static.extend([f"PREROUTING -i {dev} -d {mapped}/32 -j DNAT --to-destination {inside}",
+                           f"POSTROUTING -o {dev} -s {inside}/32 -j SNAT --to-source {mapped}"])
+        elif kind == "port_forward":
+            reject_extra(entry, {"kind", "inside", "inside_port", "protocol", "outside_port", "hairpin"}, label)
+            proto = entry.get("protocol")
+            target, port = entry.get("inside_port"), entry.get("outside_port")
+            hairpin = entry.get("hairpin", False)
+            if (proto not in ("udp", "tcp") or type(hairpin) is not bool or
+                    any(type(p) is not int or not 1 <= p <= 65535 for p in (port, target))):
+                raise ValueError(f"{label}: invalid port forward")
+            dest = interfaces[dev][4].ip
+            ingress = "" if hairpin else f" -i {dev}"
+            forwards.append(f"PREROUTING{ingress} -d {dest}/32 -p {proto} --dport {port}"
+                            f" -j DNAT --to-destination {inside}:{target}")
+            if hairpin:
+                networks = sorted({ips[4].network for ips in inside_ports.values() if 4 in ips})
+                for network in networks:
+                    forwards.append(f"POSTROUTING -s {network} -d {inside}/32 -p {proto} --dport {target}"
+                                    " -m conntrack --ctstate DNAT -j MASQUERADE")
+        else:
+            raise ValueError(f"{label}: unsupported mapping kind {kind!r}")
+    masquerade = [f"POSTROUTING -o {dev} -j MASQUERADE" for dev in outside]
+    return [f"iptables -w -t nat -A {rule}" for rule in static + forwards + masquerade]
+
+
+def vlan_id(value):
+    if type(value) is not int or not 1 <= value <= 4094:
+        raise ValueError("VLAN ID must be an integer from 1 to 4094")
+    return value
+
+
+def vlan_configuration(nodes, links, interfaces, families):
+    """Validate switch ports and resolve 802.1Q parents by Canvas interface ID."""
+    switch_settings = []
+    parents = {node_id: {} for node_id in nodes}
+    for node in nodes.values():
+        if "stp" not in node and "priority" not in node:
+            continue
+        if node.get("stp") != "rstp":
+            raise ValueError("only rstp spanning-tree settings are supported")
+        setting = f"set Bridge {node['name']} stp_enable=false rstp_enable=true"
+        if "priority" in node:
+            priority = node["priority"]
+            if type(priority) is not int or not 0 <= priority <= 61440 or priority % 4096:
+                raise ValueError("RSTP priority must be a multiple of 4096 from 0 to 61440")
+            setting += f" other_config:rstp-priority={priority}"
+        switch_settings.append(setting)
+    for link in links:
+        for end in link["ends"]:
+            node = nodes[end["node_id"]]
+            device = f"{node['name']}-eth{end['port']}"
+            parents[node["id"]][end["interface_id"]] = device
+            if "vlan" not in end:
+                continue
+            if node["type"] != "switch":
+                raise ValueError("only a switch port can set VLAN access or trunk mode")
+            config = require_object(end["vlan"], "switch port VLAN")
+            if config.get("mode") == "access":
+                reject_extra(config, {"mode", "vlan"}, "access port")
+                setting = f"vlan_mode=access tag={vlan_id(config.get('vlan'))}"
+            elif config.get("mode") == "trunk":
+                reject_extra(config, {"mode", "trunks", "native"}, "trunk port")
+                tags = config.get("trunks")
+                if not isinstance(tags, list) or not tags or config.get("native") is not None:
+                    raise ValueError("tagged trunk requires explicit VLANs and no native VLAN")
+                setting = "vlan_mode=trunk trunks=" + ",".join(str(vlan_id(tag)) for tag in tags)
+            else:
+                raise ValueError("unsupported switch port VLAN mode")
+            switch_settings.append(f"set Port {device} {setting}")
+    subcommands = {}
+    ids = set()
+    for node in nodes.values():
+        name = node["name"]
+        for sub in records(node.get("subinterfaces", []), "router subinterfaces"):
+            reject_extra(sub, {"id", "parent_interface_id", "ipv4", "ipv6", "vlan"}, "subinterface")
+            identity(sub.get("id"), ids, "subinterface")
+            parent_id = sub.get("parent_interface_id")
+            if not isinstance(parent_id, str) or parent_id not in parents[node["id"]]:
+                raise ValueError(f"{name} subinterface needs a local parent")
+            parent = parents[node["id"]][parent_id]
+            tag = vlan_id(sub.get("vlan"))
+            device = f"{parent}.{tag}"
+            if len(device) > 15 or device in interfaces[name]:
+                raise ValueError(f"overlong or duplicate VLAN subinterface {device}")
+            addresses = {}
+            for family in (4, 6):
+                value = sub.get(f"ipv{family}")
+                if value != "":
+                    if family not in families:
+                        raise ValueError("subinterface address conflicts with address_family")
+                    addresses[family] = parse_ip(value, family, device, ipaddress.ip_interface)
+            interfaces[name][device] = addresses
+            subcommands.setdefault(name, []).append(
+                f"ip link add link {parent} name {device} type vlan id {tag}")
+    return switch_settings, subcommands
+
+
+def configure_node(node, interfaces, families, subcommands, primary_mac=None):
     name = node["name"]
     commands = ["set -e", "ip link set lo up"]
+    if primary_mac is not None and f"{name}-eth0" in interfaces:
+        device = f"{name}-eth0"
+        commands.extend([f"ip link set dev {device} down",
+                         f"ip link set dev {device} address {primary_mac}"])
+    commands.extend(subcommands)
     for device, addresses in interfaces.items():
         # The research runner assigns its own IPv4 address to the first link.
         commands.extend([f"ip -4 address flush dev {device}", f"ip link set {device} up"])
         for family, address in addresses.items():
             if family == 6:
-                commands.append(f"sysctl -qw net.ipv6.conf.{device}.keep_addr_on_down=1")
+                commands.append(f"sysctl -qw net/ipv6/conf/{device}/keep_addr_on_down=1")
             nodad = " nodad" if family == 6 else ""
             commands.append(f"ip -{family} address add {address} dev {device}{nodad}")
 
@@ -466,16 +596,48 @@ def convert(definition, name, asset_root, output_path):
         raise ValueError("Canvas supporting lesson_files are unsupported")
     topology = definition["topology"]
     reject_extra(topology, {"nodes", "links"}, "topology")
+    if (definition.get("example") == "static-lab-nat"
+            and any(node.get("type") == "nat" for node in topology["nodes"])):
+        return convert_pinned_gateway(definition, name, asset_root, output_path, convert)
+    return convert_topology(definition, name, asset_root, output_path)
+
+
+def convert_topology(definition, name, asset_root, output_path):
+    topology = definition["topology"]
     families = ADDRESS_FAMILIES[definition["address_family"]]
     nodes = convert_nodes(topology["nodes"])
-    links, interfaces = convert_links(topology["links"], nodes, families)
+    links, interfaces, outside = convert_links(topology["links"], nodes, families)
     seeds = seed_directory(definition, asset_root)
     routers = [node for node in nodes.values() if node["type"] == "router"]
-    steps = [configure_node(node, interfaces[node["name"]], families)
+    switch_settings, subcommands = vlan_configuration(nodes, topology["links"], interfaces, families)
+    # The pinned VLAN Python launcher sets autoSetMacs before adding the
+    # router and hosts. Its Canvas definition omits those implicit addresses.
+    lesson_macs = ({node: f"00:00:00:00:00:{index:02x}"
+                    for index, node in enumerate(("r1", "h1", "h2", "h3", "h4"), 1)}
+                   if definition.get("example") == "vlan-lab" else {})
+    steps = [configure_node(node, interfaces[node["name"]], families, subcommands.get(node["name"], []),
+                            lesson_macs.get(node["name"]))
              for node in nodes.values() if node["type"] != "switch"]
+    loopbacks = {}
+    for node in routers:
+        address = loopback(node)
+        if address is None:
+            continue
+        if 4 not in families or address.ip in loopbacks:
+            raise ValueError(f"router {node['name']}: incompatible or duplicate IPv4 loopback")
+        loopbacks[address.ip] = node["name"]
+        steps.append({"node": node["name"], "command": f"ip -4 address add {address} dev lo",
+                      "timeout_secs": node["startup"][0]["timeout"]})
+    if switch_settings:
+        switch_name = next(node["name"] for node in nodes.values() if node["type"] == "switch")
+        steps.insert(0, {"node": switch_name,
+                         "command": "ovs-vsctl --timeout=10 -- " + " -- ".join(switch_settings)})
     sidecars = {}
     for node in routers:
         name_router = node["name"]
+        rules = nat_commands(node, interfaces[name_router], outside[name_router])
+        if rules:
+            steps.append({"node": name_router, "command": "; ".join(["set -e", *rules])})
         config, label = router_config(node, seeds)
         if not node.get("protocols", []):
             routes = []
@@ -490,15 +652,27 @@ def convert(definition, name, asset_root, output_path):
             continue
         if output_path is None:
             raise ValueError("managed FRR conversion requires --output for the config sidecars")
+        devices = dict(interfaces[name_router])
+        if (address := loopback(node)) is not None:
+            devices["lo"] = {4: address}
+        if len(node["protocols"]) == 2:
+            ospf, bgp = split_config(config)
+            ospf_file, bgp_file = f"{name_router}.ospf.conf", f"{name_router}.bgp.conf"
+            sidecars[ospf_file] = ospf_config(ospf, label, devices, families, False)
+            sidecars[bgp_file] = bgp_config(bgp, label, devices, families, loopbacks)
+            directory = Path(f"{output_path.name}.frr")
+            steps.append({"node": name_router, "frr": {"protocol": "ospfbgp",
+                          "ospf_config": str(directory / ospf_file), "bgp_config": str(directory / bgp_file)}})
+            continue
         protocol = node["protocols"][0].lower()
         filename = f"{name_router}.conf"
         if protocol == "ospf":
             # A persistent Canvas seed already contains the authored timer configuration.
             fast_timers = seeds is None and node.get("fast_timers", False)
-            sidecars[filename] = ospf_config(config, label, interfaces[name_router], families,
+            sidecars[filename] = ospf_config(config, label, devices, families,
                                             fast_timers)
         else:
-            sidecars[filename] = bgp_config(config, label, interfaces[name_router], families)
+            sidecars[filename] = bgp_config(config, label, devices, families)
         relative = Path(f"{output_path.name}.frr") / filename
         steps.append({"node": name_router, "frr": {"protocol": protocol, "config": str(relative)}})
         if protocol == "bgp":
@@ -519,7 +693,7 @@ def convert(definition, name, asset_root, output_path):
         "steps": steps,
     }
     if any(node["type"] == "switch" for node in nodes.values()):
-        scenario["switch"] = "lxbr"
+        scenario["switch"] = "ovs,failMode=standalone" if switch_settings else "lxbr"
     return scenario, sidecars
 
 

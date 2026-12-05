@@ -65,6 +65,21 @@ class BgpConfigTest(unittest.TestCase):
         self.assertIn("vtysh -N mnr-demo-replay-r1 -d zebra", forwarding["command"])
         self.assertIn("no zebra nexthop kernel enable", forwarding["command"])
 
+    def test_loopback_startup_only_accepts_typed_address_before_daemons(self):
+        canvas = static_canvas()
+        router = canvas["topology"]["nodes"][1]
+        entry = {"stage": "before-daemons", "command": "ip addr add 198.51.100.1/32 dev lo",
+                 "timeout": 5, "may_fail": False}
+        router["startup"] = [entry]
+        scenario, _ = convert(canvas, "demo", None, Path("demo.json"))
+        self.assertIn({"node": "r1", "command": "ip -4 address add 198.51.100.1/32 dev lo",
+                       "timeout_secs": 5}, scenario["steps"])
+        for override in ({"stage": "after-daemons"}, {"may_fail": True}, {"timeout": True},
+                         {"command": entry["command"] + "; echo bad"}, {"unknown": 1}):
+            router["startup"] = [{**entry, **override}]
+            with self.subTest(override=override), self.assertRaisesRegex(ValueError, "startup commands"):
+                convert(canvas, "demo", None, Path("demo.json"))
+
     def test_requires_ipv4(self):
         with self.assertRaisesRegex(ValueError, "BGP requires IPv4"):
             self.parse(CONFIG, (6,))

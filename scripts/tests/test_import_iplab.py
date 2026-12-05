@@ -100,6 +100,54 @@ class ImportIplabTest(unittest.TestCase):
             {"network": "2001:db8:2::", "prefix_len": 64, "next_hop": "2001:db8::2"},
         ]}})
 
+    def test_nat_rules_use_validated_router_ports_and_precede_masquerade(self):
+        topology = self.canvas["topology"]
+        host, router = topology["nodes"]
+        uplink = copy.deepcopy(topology["links"][0])
+        uplink["id"] = "uplink"
+        for i, end in enumerate(uplink["ends"], 3):
+            end.update(port=3, interface_id=f"if-{i:012x}", ipv4=f"198.51.100.{i}/24", ipv6="")
+        uplink["ends"][0]["port"] = 8
+        uplink["ends"][1]["outside"] = True
+        topology["links"].append(uplink)
+        forward = {"kind": "port_forward", "inside": "192.0.2.2", "protocol": "tcp",
+                   "outside_port": 8080, "inside_port": 80, "hairpin": True}
+        router["nat"] = [forward, {"kind": "static", "inside": "192.0.2.2", "outside": "203.0.113.5"}]
+        commands = [s["command"] for s in self.result("convert")["steps"] if "command" in s]
+        rules = next(c for c in commands if "iptables" in c)
+        self.assertLess(rules.index("--to-source 203.0.113.5"), rules.index("--dport 8080"))
+        self.assertIn("-s 192.0.2.0/24 -d 192.0.2.2/32", rules)
+        self.assertTrue(rules.endswith("POSTROUTING -o r1-eth3 -j MASQUERADE"))
+        forward["inside_port"] = "80; true"
+        self.reject("invalid port forward")
+        forward["inside_port"] = 80
+        uplink["ends"][1]["outside"] = False
+        self.reject("exactly one outside port")
+        uplink["ends"][0]["outside"] = True
+        self.reject("IPv4 router port")
+
+    def test_vlan_ports_and_subinterfaces_reference_local_validated_devices(self):
+        topology = self.canvas["topology"]
+        switch, router = topology["nodes"]
+        switch.clear()
+        switch.update(id="host-id", name="s1", type="switch", stp="rstp", priority=4096)
+        sw_port, router_port = topology["links"][0]["ends"]
+        sw_port.update(ipv4="", ipv6="", vlan={"mode": "trunk", "trunks": [10, 20], "native": None})
+        router["subinterfaces"] = [{"id": "sub", "parent_interface_id": router_port["interface_id"],
+                                    "vlan": 10, "ipv4": "", "ipv6": "2001:db8:10::1/64"}]
+        result = self.result("convert")
+        self.assertEqual(result["switch"], "ovs,failMode=standalone")
+        self.assertIn("trunks=10,20", result["steps"][0]["command"])
+        self.assertIn("ip link add link r1-eth2 name r1-eth2.10 type vlan id 10",
+                      result["steps"][1]["command"])
+        self.assertIn("net/ipv6/conf/r1-eth2.10/keep_addr_on_down", result["steps"][1]["command"])
+        router["subinterfaces"][0]["parent_interface_id"] = sw_port["interface_id"]
+        self.reject("local parent")
+        sw_port["vlan"]["trunks"][0] = "10; true"
+        self.reject("VLAN ID")
+        switch["priority"] = True
+        self.reject("RSTP priority")
+
     def test_seeded_and_inline_routes_produce_the_same_scenario(self):
         inline = self.result("convert")
         seed = self.setup_seed()
