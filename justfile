@@ -111,6 +111,22 @@ test-iplab *args:
 iplab-lab lab hold="0":
     python3 scripts/test_iplab.py {{quote(lab)}} --launch --hold-secs {{quote(hold)}}
 
+# Compare matched IPLab and Mininet Rust workflows live
+compare-iplab-ux lab="static-lab":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build --locked --manifest-path example/tui/Cargo.toml --target-dir example/tui/target
+    mkdir -p runs/iplab/ux
+    run_dir=$(mktemp -d "$PWD/runs/iplab/ux/run-XXXXXXXX")
+    python=(uv run --script)
+    if [[ -n "${IPLAB_UX_PYTHON:-}" ]]; then
+        python=("$IPLAB_UX_PYTHON")
+    fi
+    "${python[@]}" scripts/compare_iplab_ux.py --lab {{quote(lab)}} \
+        --upstream "${IPLAB_UPSTREAM:-../mininet-iplab}" --evidence "$run_dir/evidence" \
+        --upstream-image "${IPLAB_UPSTREAM_IMAGE:-localhost/mininet-iplab:e7350122}" \
+        --image "${IPLAB_IMAGE:-localhost/mininet-research:iplab-verify}"
+
 # build the research image (FRRouting + experiment runner)
 research-build:
     docker build -f example/Dockerfile -t {{research_image}} .
