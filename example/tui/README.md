@@ -43,6 +43,10 @@ preserve each attempt; step indices are zero-based and attempts are one-based.
 The Logs view also shows copied FRR logs for the selected node, when available
 after teardown. Event and probe timestamps are epoch milliseconds.
 
+In Logs, press `/` to find a recorded attempt by step ID, command, or node.
+Press Enter to jump to the most recent matching attempt, or Esc to cancel.
+Use the left and right arrows to move between nearby attempts.
+
 Refreshes read only appended bytes after the first load; the whole event and
 telemetry files are read again only at startup or if a file shrinks. On a
 1.8 MB multi-tenant run this measured about 60 ms for the initial load,

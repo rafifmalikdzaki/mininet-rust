@@ -23,6 +23,7 @@ const HELP: &str = "1–4 / Tab   Select view\n\
 ↑/↓, j/k    Scroll content\n\
 PgUp/PgDn   Scroll by page\n\
 ←/→, h/l    Select step attempt in Logs\n\
+/           Find Logs attempt by step ID, command or node\n\
 r           Refresh now\n\
 p           Pause / resume automatic refresh\n\
 ? or Esc    Close help\n\
@@ -50,9 +51,42 @@ struct App {
     offsets: Offsets,
     tab: usize,
     selection: usize,
+    lookup: LogLookup,
     scroll: usize,
     help: bool,
     paused: bool,
+}
+
+enum LogLookup {
+    Idle,
+    Editing(String),
+    NoMatch,
+}
+
+impl App {
+    fn edit_log_lookup(&mut self, key: KeyCode) -> bool {
+        let LogLookup::Editing(query) = &mut self.lookup else {
+            return false;
+        };
+        match key {
+            KeyCode::Char(c) => query.push(c),
+            KeyCode::Backspace => {
+                query.pop();
+            }
+            KeyCode::Esc => self.lookup = LogLookup::Idle,
+            KeyCode::Enter => {
+                if let Some(selection) = find_step_attempt(&self.snapshot, query) {
+                    self.selection = selection;
+                    self.scroll = 0;
+                    self.lookup = LogLookup::Idle;
+                } else {
+                    self.lookup = LogLookup::NoMatch;
+                }
+            }
+            _ => {}
+        }
+        true
+    }
 }
 
 fn read_json(path: &Path, errors: &mut Vec<String>) -> Option<Value> {
@@ -461,6 +495,26 @@ fn node_lines(s: &Snapshot) -> Vec<String> {
     );
     out.push(String::new());
     out.push("Attempt counts and duration are derived from runner step events.".into());
+    if let Some(links) = s.scenario.as_ref().and_then(|v| v["links"].as_array()) {
+        let endpoints = |link: &Value, side: &str| {
+            let node = text(link, side);
+            match link[format!("port_{side}")].as_u64() {
+                Some(port) => format!("{node}-eth{port}"),
+                None => node,
+            }
+        };
+        if !links.is_empty() {
+            out.push(String::new());
+            out.push("Scenario links · endpoints".into());
+            for link in links {
+                out.push(format!(
+                    "{} ↔ {}",
+                    endpoints(link, "a"),
+                    endpoints(link, "b")
+                ));
+            }
+        }
+    }
     out.extend(probe_lines(s, None));
     out
 }
@@ -520,6 +574,37 @@ fn probe_lines(s: &Snapshot, filter_node: Option<&str>) -> Vec<String> {
 fn steps(s: &Snapshot) -> Vec<&Value> {
     s.events.iter().filter(|e| e["event"] == "step").collect()
 }
+fn find_step_attempt(snapshot: &Snapshot, query: &str) -> Option<usize> {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return None;
+    }
+
+    steps(snapshot)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, step)| {
+            step["index"].as_u64()?;
+            step["attempt"].as_u64().filter(|n| *n > 0)?;
+            let id = step["step_id"].as_str().unwrap_or_default().to_lowercase();
+            let command = step["command"].as_str().unwrap_or_default().to_lowercase();
+            let node = step["node"].as_str().unwrap_or_default().to_lowercase();
+            let rank = if id == query {
+                3
+            } else if command == query {
+                2
+            } else if command.contains(&query) || node.contains(&query) {
+                1
+            } else {
+                return None;
+            };
+            Some((index, rank))
+        })
+        // Equal-ranked matches select the last recorded attempt.
+        .max_by_key(|&(_, rank)| rank)
+        .map(|(index, _)| index)
+}
+
 fn overview(s: &Snapshot, run: &Path) -> Vec<String> {
     let scenario = s.scenario.as_ref();
     let events = steps(s);
@@ -740,17 +825,43 @@ fn draw(frame: &mut Frame, app: &App) {
                 app.snapshot.events.iter().map(event_line).collect()
             },
         ),
-        _ => ("Step output · ←/→ select attempt", logs(app)),
+        _ => ("Step output · / find · ←/→ select", logs(app)),
     };
     frame.render_widget(lines_paragraph(data, title, app.scroll, true), areas[2]);
-    frame.render_widget(
-        Paragraph::new(" Tab views  ↑/↓ scroll  ←/→ step  p pause  r refresh  ? help  q quit")
-            .style(Style::default().fg(Color::Gray)),
-        areas[3],
-    );
+    let controls = " Tab views  ↑/↓ scroll  ←/→ step  p pause  r refresh  ? help  q quit";
+    let footer = match (&app.lookup, app.tab) {
+        (LogLookup::Editing(query), 3) => {
+            frame.render_widget(
+                Paragraph::new(" Enter jump · Esc cancel").style(Style::default().fg(Color::Gray)),
+                Rect {
+                    height: 1,
+                    ..areas[3]
+                },
+            );
+            let input = Line::from(format!(" / {query}"));
+            let offset = input.width().saturating_sub(usize::from(areas[3].width));
+            frame.render_widget(
+                Paragraph::new(input).scroll((0, offset.min(u16::MAX as usize) as u16)),
+                Rect {
+                    y: areas[3].y + 1,
+                    height: 1,
+                    ..areas[3]
+                },
+            );
+            None
+        }
+        (LogLookup::NoMatch, 3) => Some(format!("{controls}\n No matching attempt · / try again")),
+        _ => Some(controls.into()),
+    };
+    if let Some(footer) = footer {
+        frame.render_widget(
+            Paragraph::new(footer).style(Style::default().fg(Color::Gray)),
+            areas[3],
+        );
+    }
     if app.help {
         let width = area.width.saturating_sub(4).min(70);
-        let height = area.height.saturating_sub(2).min(13);
+        let height = area.height.saturating_sub(2).min(14);
         let rect = Rect::new(
             area.x + (area.width - width) / 2,
             area.y + (area.height - height) / 2,
@@ -807,6 +918,7 @@ fn main() -> io::Result<()> {
         offsets,
         tab: 0,
         selection: 0,
+        lookup: LogLookup::Idle,
         scroll: 0,
         help: false,
         paused: false,
@@ -836,6 +948,10 @@ fn main() -> io::Result<()> {
                         continue;
                     }
                     match key.code {
+                        code if app.edit_log_lookup(code) => {}
+                        KeyCode::Char('/') if app.tab == 3 => {
+                            app.lookup = LogLookup::Editing(String::new());
+                        }
                         KeyCode::Char('q') => break,
                         KeyCode::Char('?') => app.help = true,
                         KeyCode::Char('p') => app.paused = !app.paused,
@@ -901,6 +1017,85 @@ fn main() -> io::Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn log_lookup_prioritizes_exact_id_and_then_exact_command() {
+        let snapshot = Snapshot {
+            events: vec![
+                json!({"event":"step","index":0,"attempt":1,"step_id":"Probe-DNS","command":"dig"}),
+                json!({"event":"step","index":0,"attempt":2,"step_id":"Probe-DNS","command":"dig"}),
+                json!({"event":"step","index":1,"attempt":1,"command":"probe-dns","node":"r1"}),
+                json!({"event":"step","index":2,"attempt":1,"command":"echo dig probe-dns","node":"r2"}),
+            ],
+            ..Snapshot::default()
+        };
+        assert_eq!(find_step_attempt(&snapshot, " PROBE-dns "), Some(1));
+        assert_eq!(find_step_attempt(&snapshot, "DIG"), Some(1));
+        assert_eq!(find_step_attempt(&snapshot, "probe"), Some(3));
+        assert_eq!(find_step_attempt(&snapshot, "R1"), Some(2));
+    }
+
+    #[test]
+    fn log_lookup_skips_incomplete_records_and_keeps_log_positions() {
+        let snapshot = Snapshot {
+            events: vec![
+                json!({"event":"start"}),
+                json!({"event":"step","index":0,"command":"ping"}),
+                json!({"event":"step","index":0,"attempt":1,"command":"ping","exit_code":null}),
+                json!({"event":"step","index":0,"attempt":0,"command":"ping"}),
+                json!({"event":"step","attempt":2,"command":"ping"}),
+                json!({"event":"step","index":1,"attempt":1,"command":null,"node":"h1","netem":{"action":"clear"}}),
+            ],
+            ..Snapshot::default()
+        };
+        assert_eq!(find_step_attempt(&snapshot, "ping"), Some(1));
+        assert_eq!(find_step_attempt(&snapshot, "h1"), Some(4));
+        assert_eq!(find_step_attempt(&snapshot, "missing"), None);
+        assert_eq!(find_step_attempt(&snapshot, "  "), None);
+    }
+
+    #[test]
+    fn log_lookup_consumes_text_and_preserves_selection_on_miss_or_cancel() {
+        let mut app = App {
+            run: PathBuf::new(),
+            prometheus: None,
+            snapshot: Snapshot {
+                events: vec![
+                    json!({"event":"step","index":0,"attempt":1,"step_id":"qp4"}),
+                    json!({"event":"step","index":1,"attempt":1,"node":"r1"}),
+                ],
+                ..Snapshot::default()
+            },
+            offsets: Offsets::default(),
+            tab: 3,
+            selection: 1,
+            lookup: LogLookup::Editing(String::new()),
+            scroll: 8,
+            help: false,
+            paused: false,
+        };
+
+        assert!(app.edit_log_lookup(KeyCode::Char('q')));
+        assert!(app.edit_log_lookup(KeyCode::Esc));
+        assert!(matches!(app.lookup, LogLookup::Idle));
+        assert_eq!((app.selection, app.scroll), (1, 8));
+
+        app.lookup = LogLookup::Editing("absent".into());
+        assert!(app.edit_log_lookup(KeyCode::Enter));
+        assert!(matches!(app.lookup, LogLookup::NoMatch));
+        assert_eq!((app.selection, app.scroll), (1, 8));
+        assert!(!app.edit_log_lookup(KeyCode::Char('q')));
+
+        app.lookup = LogLookup::Editing(String::new());
+        for c in "qp45".chars() {
+            assert!(app.edit_log_lookup(KeyCode::Char(c)));
+        }
+        assert!(app.edit_log_lookup(KeyCode::Backspace));
+        assert_eq!((app.selection, app.scroll), (1, 8));
+        assert!(app.edit_log_lookup(KeyCode::Enter));
+        assert!(matches!(app.lookup, LogLookup::Idle));
+        assert_eq!((app.selection, app.scroll), (0, 0));
+    }
 
     #[test]
     fn jsonl_reader_skips_partial_tail_and_reports_bad_line() {
@@ -1198,6 +1393,18 @@ mod tests {
         assert!(output.contains("r1"));
         assert!(output.contains("12 ms"));
         assert!(output.contains("MISSING · no complete telemetry samples"));
+    }
+
+    #[test]
+    fn node_view_uses_explicit_ports_and_leaves_automatic_ports_unspecified() {
+        let snapshot = Snapshot {
+            scenario: Some(json!({"links":[{"a":"r1","port_a":7,"b":"h1","port_b":0},
+                                          {"a":"h2","b":"sw1"}]})),
+            ..Snapshot::default()
+        };
+        let lines = node_lines(&snapshot);
+        assert!(lines.contains(&"r1-eth7 ↔ h1-eth0".to_string()));
+        assert!(lines.contains(&"h2 ↔ sw1".to_string()));
     }
 
     #[test]
