@@ -14,7 +14,7 @@ ARG SOURCE_DIRTY
 ENV EXPERIMENT_SOURCE_REVISION=${SOURCE_REVISION} EXPERIMENT_SOURCE_DIRTY=${SOURCE_DIRTY}
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     frr exabgp iproute2 iptables iputils-ping traceroute iperf3 tcpdump procps coreutils util-linux \
-    kea-dhcp4-server kea-dhcp6-server isc-dhcp-relay isc-dhcp-client dhcpcd-base \
+    kea-dhcp4-server kea-dhcp6-server isc-dhcp-relay isc-dhcp-client dhcpcd-base dnsmasq-base \
     openvswitch-switch ca-certificates bind9 bind9-dnsutils knot python3 && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /src/target/release/experiment-runner /usr/local/bin/
 COPY --from=builder /src/target/release/mnexec /usr/local/bin/

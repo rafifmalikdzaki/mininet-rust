@@ -118,6 +118,12 @@ OBSERVATIONS = {
               ["ra-default-h4", "ra-default-h5", "ra-default-h6"]),
         224: ("The h4 address remains assigned but deprecated after the actual preferred lifetime",
               ["state6-h4", "preferred-lifetime-expired"]),
+        238: ("Start the authored competing DHCP server", ["rogue-race"]),
+        249: ("Release and reacquire with both servers active", ["rogue-race"]),
+        256: ("Observe both winners and their lease, router and DNS", ["rogue-race"]),
+        265: ("Stop the rogue server and remove its files", ["rogue-race"]),
+        267: ("Remove the rogue server files", ["rogue-race"]),
+        272: ("Reacquire the legitimate reserved lease and DNS", ["rogue-race"]),
         280: ("Read the client's nonempty binary lease file in its private state directory", ["normal-wire-exchanges"]),
         288: ("Running dhcpcd reports REBOOT and its IP, router, DNS, server, mask and lifetime",
               ["normal-wire-exchanges"]),
@@ -465,8 +471,6 @@ PARTIAL = {
 }
 
 UNEXERCISED = {
-    "dhcp-lab": dict.fromkeys((238, 249, 256, 265, 267, 272),
-                             "Requires the guide's rogue DHCP exercise and its recovery state. The replay covers authorized leases."),
     "secure-bgp-lab": dict.fromkeys((42, 54, 149, 154, 166, 176, 178, 195, 200, 210, 219, 224,
                                       235, 245, 290, 302),
                                      "Depends on the guide's unauthorized announcements or on removing and restoring an export guard. The replay keeps the guard active."),
@@ -667,7 +671,13 @@ def attach_evidence(sections, run, verified, *, teardown_verified=False, public_
                 evidence.append(entry)
             item["evidence"] = evidence
             statuses = {entry["status"] for entry in evidence}
-            if statuses == {"passed"} and item["id"] == "bgp-path-lab:L228":
+            if statuses == {"passed"} and item["id"] == "dhcp-lab:L256":
+                output = Path(evidence[0]["stdout"]).read_text()
+                if all(f"OBSERVED_WINNER {winner}" in output for winner in ("legitimate", "rogue")):
+                    item.update(status="VERIFIED", reason=item["observation"])
+                else:
+                    item.update(status="INCONCLUSIVE", reason="Bounded race did not observe both winners")
+            elif statuses == {"passed"} and item["id"] == "bgp-path-lab:L228":
                 second_hops = []
                 for entry in evidence:
                     rows = (line.split() for line in Path(entry["stdout"]).read_text().splitlines())

@@ -167,6 +167,125 @@ printf 'DHCP_RELEASE_PCAP '; base64 -w0 release.pcap; echo
     return "unshare --mount --propagation private sh -ec " + quote(body)
 
 
+def rogue_race():
+    # Both daemons remain on the authored shared LAN. Mounts isolate all files
+    # while nsenter selects the actual rogue and h1 network namespaces.
+    body = r"""
+set -eu
+mount -t tmpfs -o mode=1777,size=16m tmpfs /tmp
+mkdir /tmp/netns
+mount --rbind /run/netns /tmp/netns
+mount -t tmpfs -o mode=0755,size=8m tmpfs /run
+mount -t tmpfs -o mode=0755,size=8m tmpfs /var/lib/dhcpcd
+cd /tmp
+touch resolv.conf
+mount --bind /tmp/resolv.conf /etc/resolv.conf
+cleanup() {
+    test -z "${capture:-}" || kill -INT "$capture" 2>/dev/null || true
+    nsenter --net=/tmp/netns/h1 dhcpcd -4 -k h1-eth0 >/dev/null 2>&1 || true
+    if test -s /tmp/rogue.pid; then kill "$(cat /tmp/rogue.pid)" 2>/dev/null || true; fi
+    rm -f /tmp/rogue.pid /tmp/rogue.leases
+    # Restore addresses removed by the IPv4 client, including on failure.
+    if test -f /tmp/v6-snapshot; then
+        python3 -c 'import json,time
+x=json.load(open("/tmp/v6-snapshot")); elapsed=int(time.monotonic()-x["time"])
+for a in x["addresses"]:
+    def remaining(key):
+        n=a[key]
+        return "forever" if n==4294967295 else str(max(0,n-elapsed))
+    valid=remaining("valid_life_time")
+    if valid!="0": print(a["local"]+"/"+str(a["prefixlen"]), remaining("preferred_life_time"), valid)
+' >/tmp/v6-restore
+        cat /tmp/v6-snapshot /tmp/v6-restore
+        while read -r addr preferred valid; do
+            nsenter --net=/tmp/netns/h1 ip -6 -o addr show dev h1-eth0 | grep -F " $addr " || \
+                nsenter --net=/tmp/netns/h1 ip -6 addr add "$addr" dev h1-eth0 preferred_lft "$preferred" valid_lft "$valid"
+        done </tmp/v6-restore
+        nsenter --net=/tmp/netns/h1 ip -6 addr show dev h1-eth0 scope global
+    fi
+}
+trap cleanup EXIT
+nsenter --net=/tmp/netns/rogue dnsmasq --conf-file=/dev/null --port=0 --interface=rogue-eth0 \
+  --bind-interfaces --dhcp-range=10.10.0.201,10.10.0.250,255.255.255.0,120 \
+  --dhcp-option=option:router,10.10.0.254 --dhcp-option=option:dns-server,6.6.6.6 \
+  --dhcp-leasefile=/tmp/rogue.leases --pid-file=/tmp/rogue.pid
+test -s /tmp/rogue.pid
+nsenter --net=/tmp/netns/h1 ip -6 -j addr show dev h1-eth0 scope global | \
+    python3 -c 'import json,sys,time
+print(json.dumps({"time":time.monotonic(),"addresses":[a for a in json.load(sys.stdin)[0]["addr_info"] if a.get("family")=="inet6"]}))' >/tmp/v6-snapshot
+nsenter --net=/tmp/netns/h1 tcpdump -l -n -vv -i h1-eth0 'udp port 67 or udp port 68' >offers.log 2>&1 &
+capture=$!
+for i in $(seq 1 40); do grep -q 'listening on h1-eth0' offers.log && break; sleep .1; done
+grep 'listening on h1-eth0' offers.log
+for attempt in $(seq 1 6); do
+    echo "RACE_ATTEMPT $attempt"
+    nsenter --net=/tmp/netns/h1 dhcpcd -4 -k h1-eth0 >/dev/null 2>&1 || true
+    rm -f /var/lib/dhcpcd/h1-eth0.lease
+    nsenter --net=/tmp/netns/h1 ip addr flush dev h1-eth0 scope global
+    nsenter --net=/tmp/netns/h1 dhcpcd -1 -B -d -4 -t 15 h1-eth0 >client.log 2>&1 || { cat client.log; exit 1; }
+    cat client.log
+    nsenter --net=/tmp/netns/h1 dhcpcd -4 -t 15 h1-eth0
+    nsenter --net=/tmp/netns/h1 dhcpcd -4 -U h1-eth0 >fields
+    cat fields /etc/resolv.conf
+    nsenter --net=/tmp/netns/h1 ip -4 addr show dev h1-eth0
+    nsenter --net=/tmp/netns/h1 ip -4 route show default
+    if test -f /tmp/rogue.leases; then cat /tmp/rogue.leases; fi
+    if grep -q 'offered .* from 10.10.0.1' client.log; then
+        grep -Fx 'dhcp_server_identifier=10.10.0.1' fields
+        grep -Fx 'ip_address=10.10.0.50' fields
+        grep -Fx 'routers=10.10.0.1' fields
+        grep -Fx 'domain_name_servers=8.8.8.8' fields
+        grep -Fx 'nameserver 8.8.8.8' /etc/resolv.conf
+        nsenter --net=/tmp/netns/h1 ip -4 route show default | grep -F 'via 10.10.0.1'
+    elif grep -q 'offered .* from 10.10.0.254' client.log; then
+        grep -Fx 'dhcp_server_identifier=10.10.0.254' fields
+        grep -E '^ip_address=10[.]10[.]0[.](20[1-9]|2[1-4][0-9]|250)$' fields
+        sed -n 's/^ip_address=//p' fields >rogue-address
+        grep -F "$(cat rogue-address)" /tmp/rogue.leases
+        grep -Fx 'routers=10.10.0.254' fields
+        grep -Fx 'domain_name_servers=6.6.6.6' fields
+        grep -Fx 'nameserver 6.6.6.6' /etc/resolv.conf
+        nsenter --net=/tmp/netns/h1 ip -4 route show default | grep -F 'via 10.10.0.254'
+    else exit 1; fi
+    grep -q 'offered .* from 10.10.0.1' client.log && touch legitimate || true
+    grep -q 'offered .* from 10.10.0.254' client.log && touch rogue || true
+    test ! -e legitimate || test ! -e rogue || break
+done
+if test -s rogue-address; then
+    rogue_ip=$(cat rogue-address)
+    nsenter --net=/tmp/netns/r1 sh -ec 'for pid in $(pgrep -x kea-dhcp4); do
+        if test "$(readlink /proc/$pid/ns/net)" = "$(readlink /proc/self/ns/net)"; then
+            nsenter -t "$pid" -m cat /tmp/kea/leases.csv >/tmp/kea-observed
+            cat /tmp/kea-observed
+            ! grep -F "$1" /tmp/kea-observed
+            exit $?
+        fi
+    done; exit 1' sh "$rogue_ip"
+    echo ROGUE_ABSENT_FROM_KEA
+fi
+kill -INT "$capture"
+wait "$capture" || true
+capture=
+cat offers.log
+for winner in legitimate rogue; do test ! -e "$winner" || echo "OBSERVED_WINNER $winner"; done
+kill "$(cat /tmp/rogue.pid)"
+rm -f /tmp/rogue.pid /tmp/rogue.leases
+test ! -e /tmp/rogue.pid && test ! -e /tmp/rogue.leases
+nsenter --net=/tmp/netns/h1 dhcpcd -4 -k h1-eth0 >/dev/null 2>&1 || true
+rm -f /var/lib/dhcpcd/h1-eth0.lease
+nsenter --net=/tmp/netns/h1 ip addr flush dev h1-eth0 scope global
+nsenter --net=/tmp/netns/h1 dhcpcd -1 -B -d -4 -t 15 h1-eth0
+nsenter --net=/tmp/netns/h1 dhcpcd -4 -t 15 h1-eth0
+nsenter --net=/tmp/netns/h1 dhcpcd -4 -U h1-eth0 >fields
+cat fields /etc/resolv.conf
+nsenter --net=/tmp/netns/h1 ip -4 route show default
+for field in ip_address=10.10.0.50 routers=10.10.0.1 domain_name_servers=8.8.8.8 dhcp_server_identifier=10.10.0.1; do grep -Fx "$field" fields; done
+grep -Fx 'nameserver 8.8.8.8' /etc/resolv.conf
+echo ROGUE_RECOVERY_OK
+"""
+    return "unshare --mount --propagation private sh -ec " + quote(body)
+
+
 def service_table(family):
     # Read the Kea daemon's own lease journal, newest row per address. Use
     # the same network namespace check as for live edits of the active pool.
@@ -283,6 +402,7 @@ def checks():
     yield "r2", "relay-state", relay_state()
     yield "r1", "kea4-leases", service_table(4)
     yield "r1", "kea6-leases", service_table(6)
+    yield "rogue", "rogue-race", rogue_race()
     yield "h1", "normal-wire-exchanges", normal_wire()
     yield "r1", "reserve-by-observed-duid", reserve_client_duid()
     yield "h1", "duid-reservation-lease", (
@@ -294,7 +414,7 @@ def checks():
 
 
 if __name__ == "__main__":
-    status = main("dhcp-lab", checks, __doc__, timeouts={"preferred-lifetime-expired": 150, "normal-wire-exchanges": 80})
+    status = main("dhcp-lab", checks, __doc__, timeouts={"preferred-lifetime-expired": 150, "normal-wire-exchanges": 80, "rogue-race": 180})
     if "--check-run" in sys.argv:
         run = Path(sys.argv[sys.argv.index("--check-run") + 1])
         try:
