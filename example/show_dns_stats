@@ -1,0 +1,150 @@
+#!/usr/bin/python3
+"""Show DNS query and response counters for this node's managed daemon."""
+
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+
+STATS_FILE = Path("/tmp/named.stats")
+BASELINE_FILE = Path("/tmp/show_dns_stats.baseline")
+SECTIONS = {
+    "++ Incoming Queries ++": ("A",),
+    "++ Outgoing Rcodes ++": ("NOERROR", "NXDOMAIN"),
+}
+KNOT_SECTIONS = dict(zip(("query-type", "response-code"), SECTIONS, strict=True))
+
+
+def enter_daemon_mount():
+    listeners = subprocess.check_output(
+        ["ss", "-Hlunp", "sport = :53"], text=True, timeout=5,
+    )
+    daemons = set(re.findall(r'"(named|knotd)",pid=([0-9]+),', listeners))
+    if len(daemons) != 1:
+        raise ValueError("expected one managed DNS daemon on this node")
+
+    daemon, pid = daemons.pop()
+    mount = Path(f"/proc/{pid}/ns/mnt")
+    if not mount.samefile("/proc/self/ns/mnt"):
+        # Keep the node's network namespace so rndc reaches the same listener.
+        os.execvp("nsenter", ["nsenter", f"--mount={mount}", "--",
+                             os.path.abspath(__file__), *sys.argv[1:]])
+    pid_file = {"named": "/tmp/named.pid", "knotd": "/tmp/knot.pid"}[daemon]
+    if Path(pid_file).read_text().strip() != pid:
+        raise ValueError("listener is not this node's managed DNS daemon")
+    return daemon
+
+
+def read_bind_snapshot():
+    # BIND appends a synchronous dump for every `rndc stats` command. Discard
+    # the previous dump under the lock so a failed request cannot reuse it.
+    STATS_FILE.unlink(missing_ok=True)
+    subprocess.run(["rndc", "-k", "/tmp/control.key", "-s", "127.0.0.1", "-p", "953", "stats"],
+                   check=True, stdout=subprocess.DEVNULL, timeout=10)
+    lines = STATS_FILE.read_text().splitlines()
+    if (len(lines) < 4
+            or not re.fullmatch(r"\+\+\+ Statistics Dump \+\+\+ \([0-9]+\)", lines[0])
+            or not re.fullmatch(r"--- Statistics Dump --- \([0-9]+\)", lines[-1])):
+        raise ValueError("incomplete BIND statistics dump")
+
+    counts = {}
+    section = None
+    for line in lines[1:-1]:
+        if line.startswith(("+++ Statistics Dump", "--- Statistics Dump")):
+            raise ValueError("expected a single BIND statistics dump")
+        if line.startswith("++ ") and line.endswith(" ++"):
+            section = line if line in SECTIONS else None
+            if section:
+                if section in counts:
+                    raise ValueError(f"duplicate BIND statistics section {section}")
+                counts[section] = {}
+        elif section:
+            counter = re.fullmatch(r"\s*([0-9]+)\s+([A-Za-z][A-Za-z0-9-]*)\s*", line)
+            if counter is None:
+                raise ValueError(f"invalid BIND counter in {section}: {line!r}")
+            count, name = counter.groups()
+            if name in counts[section]:
+                raise ValueError(f"duplicate BIND counter {name} in {section}")
+            counts[section][name] = int(count)
+
+    if counts.keys() != SECTIONS.keys():
+        raise ValueError("BIND statistics dump lacks query types or response codes")
+    return counts
+
+
+def read_knot_snapshot():
+    control = ["knotc", "-x", "-t", "5", "-s", "/tmp/knot.sock"]
+    config = subprocess.check_output([*control, "conf-read"], text=True, timeout=10)
+    enabled = {"template[default].global-module = mod-stats/default",
+               *(f"mod-stats[default].{key} = on" for key in KNOT_SECTIONS)}
+    if not enabled.issubset(config.splitlines()):
+        raise ValueError("managed Knot statistics module is not enabled")
+
+    data = subprocess.check_output([*control, "stats", "mod-stats"], text=True, timeout=10)
+    counts = {section: {} for section in SECTIONS}
+    for line in data.splitlines():
+        if not line.startswith(("mod-stats.query-type", "mod-stats.response-code")):
+            continue
+        counter = re.fullmatch(r"mod-stats\.(query-type|response-code)\[([A-Z0-9-]+)\] = ([0-9]+)", line)
+        if not counter:
+            raise ValueError(f"invalid Knot counter: {line!r}")
+        group, name, count = counter.groups()
+        section = counts[KNOT_SECTIONS[group]]
+        if name in section:
+            raise ValueError(f"duplicate Knot counter: {line!r}")
+        section[name] = int(count)
+    return counts
+
+
+def read_baseline():
+    try:
+        baseline = json.loads(BASELINE_FILE.read_text())
+    except FileNotFoundError:
+        return {section: {} for section in SECTIONS}
+    if (not isinstance(baseline, dict) or baseline.keys() != SECTIONS.keys()
+            or any(not isinstance(counters, dict)
+                   or any(type(count) is not int or count < 0 for count in counters.values())
+                   for counters in baseline.values())):
+        raise ValueError("invalid reset baseline")
+    return baseline
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--reset", action="store_true", help="clear the displayed counters")
+    args = parser.parse_args()
+
+    daemon = enter_daemon_mount()
+    os.umask(0o077)
+    # The daemon owns this private tmpfs. Its lock and baseline disappear with
+    # that mount, including when the node is restarted.
+    with BASELINE_FILE.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        current = read_bind_snapshot() if daemon == "named" else read_knot_snapshot()
+        # Both daemons omit counters whose value is zero.
+        for section, names in SECTIONS.items():
+            for name in names:
+                current[section].setdefault(name, 0)
+        if args.reset:
+            pending = BASELINE_FILE.with_suffix(".pending")
+            pending.write_text(json.dumps(current))
+            pending.replace(BASELINE_FILE)
+            baseline = current
+        else:
+            baseline = read_baseline()
+
+        for section in SECTIONS:
+            for name, count in sorted(current[section].items()):
+                print(name, max(0, count - baseline[section].get(name, 0)))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        sys.exit(f"show_dns_stats: {error}")
