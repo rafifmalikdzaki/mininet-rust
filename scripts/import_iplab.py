@@ -11,11 +11,15 @@ import sys
 
 from import_iplab_bgp import bgp_config
 from import_iplab_combined import loopback, split_config
+from import_iplab_dhcp import convert_dhcp
+from import_iplab_dns import convert_dns, missing_glue_warning
 from import_iplab_gateway import convert_pinned_gateway
 from contextlib import ExitStack
 
 
 ADDRESS_FAMILIES = {"ipv4": (4,), "ipv6": (6,), "dual": (4, 6)}
+DNS_EXAMPLES = {"dns-lab", "dnssec-lab"}
+DNS_APEX = re.compile(r"(?:[A-Za-z0-9_-]+\.)+")
 SCENARIO_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
 NODE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,8}")
 INTERFACE_ID = re.compile(r"if-[0-9a-f]{12}")
@@ -98,6 +102,55 @@ def example_id(definition, path):
     if not isinstance(example, str) or not example:
         raise ValueError("example must be a nonempty string")
     return example
+
+
+def dns_fqdn(name, apex):
+    name = name.strip().lower()
+    if name in ("", "@"):
+        return apex
+    if name.endswith("."):
+        return name
+    return f"{name}." if apex == "." else f"{name}.{apex}"
+
+
+def dns_diagnostics(nodes):
+    """Check zone names and find in-bailiwick delegations missing address records."""
+    warnings = []
+    for node in nodes:
+        if "dns" not in node:
+            continue
+        label = f"DNS node {node.get('name')!r}"
+        dns = require_object(node["dns"], f"{label} dns")
+        for zone in records(dns.get("zones"), f"{label} zones"):
+            name = zone.get("name")
+            if not isinstance(name, str) or not name.endswith("."):
+                raise ValueError(f"{label}: invalid DNS zone apex {name!r}; expected a trailing dot")
+            if name != "." and not DNS_APEX.fullmatch(name):
+                raise ValueError(f"{label}: invalid DNS zone apex {name!r}; invalid DNS characters or empty label")
+            if zone.get("kind") != "primary":
+                continue
+            apex = name.lower()
+            addresses = set()
+            delegations = []
+            for record in records(zone.get("records"), f"{label} zone {name!r} records"):
+                record_type = record.get("type")
+                if record_type not in ("NS", "A", "AAAA"):
+                    continue
+                owner = record.get("name")
+                if not isinstance(owner, str):
+                    raise ValueError(f"{label} zone {name!r}: expected a text {record_type} record owner")
+                owner = dns_fqdn(owner, apex)
+                if record_type in ("A", "AAAA"):
+                    addresses.add(owner)
+                elif owner != apex and (apex == "." or owner.endswith(f".{apex}")):
+                    target = record.get("rdata")
+                    if not isinstance(target, str) or not target.strip():
+                        raise ValueError(f"{label} zone {name!r}: expected a nameserver for {owner!r}")
+                    delegations.append((owner, dns_fqdn(target, apex)))
+            for owner, target in delegations:
+                if (target == owner or target.endswith(f".{owner}")) and target not in addresses:
+                    warnings.append(missing_glue_warning(node.get("name"), name, owner, target))
+    return warnings
 
 
 def inspect(definition, example, catalog_path):
@@ -596,9 +649,14 @@ def convert(definition, name, asset_root, output_path):
         raise ValueError("Canvas supporting lesson_files are unsupported")
     topology = definition["topology"]
     reject_extra(topology, {"nodes", "links"}, "topology")
+    if definition.get("example") in DNS_EXAMPLES:
+        dns_diagnostics(topology["nodes"])
+        return convert_dns(definition, name, asset_root, output_path, convert_topology)
     if (definition.get("example") == "static-lab-nat"
             and any(node.get("type") == "nat" for node in topology["nodes"])):
         return convert_pinned_gateway(definition, name, asset_root, output_path, convert)
+    if any("dhcp" in n for n in topology["nodes"]):
+        return convert_dhcp(definition, name, asset_root, output_path, convert)
     return convert_topology(definition, name, asset_root, output_path)
 
 
@@ -727,12 +785,17 @@ def main():
         command.add_argument("-o", "--output", type=Path, help="new JSON file (defaults to stdout)")
     args = parser.parse_args()
     sidecars = {}
+    warnings = []
     try:
         definition = read_canvas(args.definition)
         example = example_id(definition, args.definition)
         if args.action == "inspect":
+            if example in DNS_EXAMPLES:
+                warnings = dns_diagnostics(definition["topology"]["nodes"])
             result = inspect(definition, example, args.catalog)
         else:
+            if example in DNS_EXAMPLES and "example" not in definition:
+                raise ValueError(f"DNS adapter requires the pinned {example} definition")
             name = args.name if args.name is not None else example
             result, sidecars = convert(definition, name, args.asset_root, args.output)
         output = json.dumps(result, indent=2) + "\n"
@@ -740,6 +803,8 @@ def main():
             print(output, end="")
         else:
             write_conversion(args.output, output, sidecars)
+        for warning in warnings:
+            print(f"warning: {warning}", file=sys.stderr)
         if args.action == "convert" and definition["persistent_config"]:
             print("warning: IPLab persistent_config seeds the initial routing configuration. "
                   "Interactive FRR config persistence is outside this conversion.",
