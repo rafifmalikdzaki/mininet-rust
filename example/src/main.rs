@@ -1,5 +1,7 @@
 mod capture;
 mod frr;
+mod frr_telemetry;
+mod ip_telemetry;
 mod netem;
 
 use mn_net::{Mininet, MininetOptions};
@@ -437,15 +439,182 @@ fn scope_interfaces(node: &str, raw: &[u8], key: &str) -> (Vec<u8>, bool) {
 
 type FrrRouters<'a> = HashMap<&'a str, frr::Router>;
 
+const SAMPLE_NODE_CONCURRENCY: usize = 4;
+
+struct NodeSample<'a> {
+    name: &'a str,
+    namespace_pid: Option<String>,
+    pathspace: String,
+    probes: Vec<(&'static str, &'static str)>,
+}
+
+struct ProbeSample {
+    record: serde_json::Value,
+    error_event: Option<serde_json::Value>,
+}
+
+impl NodeSample<'_> {
+    fn collect(&self, samples: &mut Vec<ProbeSample>) -> io::Result<()> {
+        let first_frr = self
+            .probes
+            .partition_point(|(probe, _)| probe.starts_with("ip_"));
+        let (ip, frr) = self.probes.split_at(first_frr);
+        let ip = match ip.split_first() {
+            Some((&(probe, query), rest)) if rest.starts_with(&ip_telemetry::PROBES) => {
+                samples.push(self.single(probe, query)?);
+                if let Some(group) = self.ip_batch()? {
+                    samples.extend(group);
+                    &rest[ip_telemetry::PROBES.len()..]
+                } else {
+                    rest
+                }
+            }
+            _ => ip,
+        };
+        for &(probe, query) in ip {
+            samples.push(self.single(probe, query)?);
+        }
+        if frr.len() > 1 {
+            Self::check_interrupt()?;
+            if let Some(group) = self.batch(frr)? {
+                samples.extend(group);
+                return Ok(());
+            }
+        }
+        for &(probe, query) in frr {
+            samples.push(self.single(probe, query)?);
+        }
+        Ok(())
+    }
+
+    fn check_interrupt() -> io::Result<()> {
+        if INTERRUPTED.load(Ordering::SeqCst) {
+            return Err(io::Error::other("interrupted"));
+        }
+        Ok(())
+    }
+
+    fn command(&self) -> Command {
+        let mut cmd = Command::new("timeout");
+        cmd.args(["--kill-after=1s", "5s"]);
+        if let Some(pid) = &self.namespace_pid {
+            cmd.args(["mnexec", "-a", pid]);
+        }
+        cmd
+    }
+
+    fn batch(&self, probes: &[(&str, &str)]) -> io::Result<Option<Vec<ProbeSample>>> {
+        let mut cmd = self.command();
+        cmd.args(["vtysh", "-N", &self.pathspace, "-E"]);
+        let commands: Vec<_> = probes.iter().map(|(_, query)| *query).collect();
+        for query in &commands {
+            cmd.args(["-c", query]);
+        }
+        let output = cmd.output()?;
+        let sampled_at = timestamp();
+        Self::check_interrupt()?;
+        if !output.status.success() || !output.stderr.is_empty() {
+            return Ok(None);
+        }
+        let Some(stdout) = frr_telemetry::split(&output.stdout, &commands) else {
+            return Ok(None);
+        };
+        let samples = probes.iter().zip(stdout).map(|(&(probe, query), stdout)| {
+            let mut sample = self.record((probe, query), sampled_at, output.status, stdout, &[]);
+            sample.record["sampling"] = json!("frr_batch");
+            sample
+        });
+        Ok(Some(samples.collect()))
+    }
+
+    fn ip_batch(&self) -> io::Result<Option<[ProbeSample; 2]>> {
+        Self::check_interrupt()?;
+        let output = ip_telemetry::capture(self.command());
+        let sampled_at = timestamp();
+        Self::check_interrupt()?;
+        let Ok(output) = output else {
+            return Ok(None);
+        };
+        if !output.status.success() || !output.stderr.is_empty() {
+            return Ok(None);
+        }
+        let Some(stdout) = ip_telemetry::split(&output.stdout) else {
+            return Ok(None);
+        };
+        Ok(Some(std::array::from_fn(|index| {
+            let mut sample = self.record(
+                ip_telemetry::PROBES[index],
+                sampled_at,
+                output.status,
+                stdout[index],
+                &[],
+            );
+            sample.record["sampling"] = json!("ip_batch");
+            sample
+        })))
+    }
+
+    fn single(&self, probe: &str, query: &str) -> io::Result<ProbeSample> {
+        Self::check_interrupt()?;
+        let mut cmd = self.command();
+        if probe.starts_with("ip_") {
+            cmd.arg("/bin/sh").arg("-c").arg(query);
+        } else {
+            cmd.args(["vtysh", "-N", &self.pathspace, "-c", query]);
+        }
+        let output = cmd.output()?;
+        Ok(self.record(
+            (probe, query),
+            timestamp(),
+            output.status,
+            &output.stdout,
+            &output.stderr,
+        ))
+    }
+
+    fn record(
+        &self,
+        (probe, query): (&str, &str),
+        sampled_at: u128,
+        status: std::process::ExitStatus,
+        raw_stdout: &[u8],
+        stderr: &[u8],
+    ) -> ProbeSample {
+        let filtered = self.namespace_pid.is_none();
+        let (stdout, scoped) = match probe {
+            "ip_link" | "ip_addr" if filtered => scope_interfaces(self.name, raw_stdout, "ifname"),
+            "ip_route" | "ip_route6" if filtered => scope_interfaces(self.name, raw_stdout, "dev"),
+            _ => (raw_stdout.to_vec(), false),
+        };
+        let record = json!({"timestamp_ms":sampled_at, "node":self.name, "probe":probe, "command":query,
+            "stdout_scope": if scoped {"node"} else {"raw"}, "exit_code":status.code(),
+            "stdout":String::from_utf8_lossy(&stdout), "stderr":String::from_utf8_lossy(stderr)});
+        let error_event = (!status.success()).then(|| {
+            json!({"event":"telemetry_error", "timestamp_ms":sampled_at, "node":self.name,
+                "probe":probe, "exit_code":status.code(), "stderr":String::from_utf8_lossy(stderr)})
+        });
+        ProbeSample {
+            record,
+            error_event,
+        }
+    }
+}
+
 fn sample(net: &Mininet, s: &Scenario, dir: &Path, routers: &FrrRouters<'_>) -> Result<()> {
     let mut file = artifact_file(&dir.join("telemetry.jsonl"), true)?;
+    let mut nodes = Vec::new();
     for node in &s.nodes {
         let Some(n) = net.get(&node.name) else {
             continue;
         };
-        if n.node().in_namespace && n.node().pid().is_none() {
-            continue;
-        }
+        let namespace_pid = if n.node().in_namespace {
+            let Some(pid) = n.node().pid() else {
+                continue;
+            };
+            Some(pid.to_string())
+        } else {
+            None
+        };
         let pathspace = frr::pathspace(&s.name, &node.name);
         let base = Path::new(frr::RUNTIME_ROOT).join(&pathspace);
         let has_daemon = |daemon| match routers.get(node.name.as_str()) {
@@ -454,11 +623,8 @@ fn sample(net: &Mininet, s: &Scenario, dir: &Path, routers: &FrrRouters<'_>) -> 
                 .is_some_and(|p| p.daemons().contains(&daemon)),
             None => base.join(format!("{daemon}.conf")).exists(),
         };
-        let mut probes = vec![
-            ("ip_link", "ip -j -s link"),
-            ("ip_addr", "ip -j address"),
-            ("ip_route", "ip -j route show table all"),
-        ];
+        let mut probes = vec![("ip_link", "ip -j -s link")];
+        probes.extend(ip_telemetry::PROBES);
         if s.ipv6_telemetry {
             probes.push(("ip_route6", "ip -j -6 route show table all"));
         }
@@ -483,54 +649,63 @@ fn sample(net: &Mininet, s: &Scenario, dir: &Path, routers: &FrrRouters<'_>) -> 
                 probes.push(("bgp_routes6", "show bgp ipv6 unicast"));
             }
         }
-        for (probe, query) in probes {
-            check_interrupted()?;
-            let mut cmd = Command::new("timeout");
-            cmd.args(["--kill-after=1s", "5s"]);
-            if n.node().in_namespace {
-                cmd.arg("mnexec").arg("-a").arg(
-                    n.node()
-                        .pid()
-                        .ok_or("node has no namespace process")?
-                        .to_string(),
-                );
-            }
-            if probe.starts_with("ip_") {
-                cmd.arg("/bin/sh").arg("-c").arg(query);
-            } else {
-                cmd.args(["vtysh", "-N", &pathspace, "-c", query]);
-            }
-            let output = cmd.output()?;
-            // Switches share the container network namespace, so their probes
-            // must be narrowed to the sampled switch. Host probes already run
-            // inside the host's namespace and must stay complete: scenarios may
-            // create non-`<node>-eth` interfaces (gre, tun, bridges).
-            let filtered = !n.node().in_namespace;
-            let (stdout, scoped) = match probe {
-                "ip_link" | "ip_addr" if filtered => {
-                    scope_interfaces(&node.name, &output.stdout, "ifname")
+        nodes.push(NodeSample {
+            name: &node.name,
+            namespace_pid,
+            pathspace,
+            probes,
+        });
+    }
+    for chunk in nodes.chunks(SAMPLE_NODE_CONCURRENCY) {
+        std::thread::scope(|scope| -> Result<()> {
+            let mut workers = Vec::with_capacity(chunk.len());
+            let spawned = chunk.iter().try_for_each(|node| {
+                let worker = std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let mut samples = Vec::with_capacity(node.probes.len());
+                    let result = node.collect(&mut samples);
+                    (samples, result)
+                })?;
+                workers.push((node.name, worker));
+                Ok(())
+            });
+            finish_sample_workers(workers, spawned, |sample| {
+                writeln!(file, "{}", serde_json::to_string(&sample.record)?)?;
+                if let Some(error_event) = sample.error_event {
+                    event(dir, error_event)?;
                 }
-                "ip_route" | "ip_route6" if filtered => {
-                    scope_interfaces(&node.name, &output.stdout, "dev")
-                }
-                _ => (output.stdout.clone(), false),
-            };
-            let record = json!({"timestamp_ms":timestamp(), "node":node.name, "probe":probe, "command":query,
-                "stdout_scope": if scoped {"node"} else {"raw"},
-                "exit_code":output.status.code(),
-                "stdout":String::from_utf8_lossy(&stdout),
-                "stderr":String::from_utf8_lossy(&output.stderr)});
-            writeln!(file, "{}", serde_json::to_string(&record)?)?;
-            if !output.status.success() {
-                event(
-                    dir,
-                    json!({"event":"telemetry_error", "timestamp_ms":timestamp(), "node":node.name,
-                    "probe":probe, "exit_code":output.status.code(), "stderr":String::from_utf8_lossy(&output.stderr)}),
-                )?;
-            }
-        }
+                Ok(())
+            })
+        })?;
     }
     Ok(())
+}
+
+type SampleWorker<'scope> =
+    std::thread::ScopedJoinHandle<'scope, (Vec<ProbeSample>, io::Result<()>)>;
+
+fn finish_sample_workers(
+    workers: Vec<(&str, SampleWorker<'_>)>,
+    spawned: io::Result<()>,
+    mut write_sample: impl FnMut(ProbeSample) -> Result<()>,
+) -> Result<()> {
+    let mut outcome = spawned.map_err(Into::into);
+    // Join every worker explicitly so a later panic cannot escape the scope.
+    // Emit the same scenario-ordered prefix as before an artifact or probe error.
+    for (node, worker) in workers {
+        let joined = worker.join();
+        if outcome.is_ok() {
+            outcome = (|| {
+                let (samples, result) = joined.map_err(|_| {
+                    io::Error::other(format!("telemetry worker for {node} panicked"))
+                })?;
+                for sample in samples {
+                    write_sample(sample)?;
+                }
+                result.map_err(Into::into)
+            })();
+        }
+    }
+    outcome
 }
 
 fn capture_frr(s: &Scenario, dir: &Path, routers: &FrrRouters<'_>) -> Result<()> {
@@ -1057,6 +1232,55 @@ fn real_main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn telemetry_joins_later_panics_after_errors() {
+        for failure in ["spawn", "probe", "artifact", "panic"] {
+            let result = std::thread::scope(|scope| {
+                let first = scope.spawn(|| {
+                    if failure == "panic" {
+                        panic!("first worker");
+                    }
+                    let samples = vec![ProbeSample {
+                        record: json!({}),
+                        error_event: None,
+                    }];
+                    let result = if failure == "probe" {
+                        Err(io::Error::other(failure))
+                    } else {
+                        Ok(())
+                    };
+                    (samples, result)
+                });
+                let later = scope.spawn(|| panic!("later worker"));
+                let spawned = if failure == "spawn" {
+                    Err(io::Error::other(failure))
+                } else {
+                    Ok(())
+                };
+                let mut writes = 0;
+                let result = finish_sample_workers(
+                    vec![("first", first), ("later", later)],
+                    spawned,
+                    |_| {
+                        writes += 1;
+                        if failure == "artifact" {
+                            return Err(io::Error::other(failure).into());
+                        }
+                        Ok(())
+                    },
+                );
+                assert_eq!(writes, usize::from(matches!(failure, "probe" | "artifact")));
+                result
+            });
+            let expected = if failure == "panic" {
+                "telemetry worker for first panicked"
+            } else {
+                failure
+            };
+            assert_eq!(result.unwrap_err().to_string(), expected);
+        }
+    }
 
     #[test]
     fn captures_large_command_output_and_preserves_timeout_exit_code() {
