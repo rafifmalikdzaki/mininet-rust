@@ -1186,8 +1186,10 @@ fn real_main() -> Result<()> {
             .into())
         }
     };
-    let input = fs::read(path)?;
-    let scenario: Scenario = serde_json::from_slice(&input)?;
+    let input =
+        fs::read(path).map_err(|error| format!("read scenario {}: {error}", path.display()))?;
+    let scenario: Scenario = serde_json::from_slice(&input)
+        .map_err(|error| format!("parse scenario {}: {error}", path.display()))?;
     let topo = validate(&scenario)?;
     let mut routers = FrrRouters::new();
     for step in &scenario.steps {
