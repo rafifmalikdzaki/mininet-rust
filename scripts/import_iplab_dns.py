@@ -12,6 +12,13 @@ PINNED_DNS = "9cfc9d4797b83ff64ce521e787b1a06c801cdc6ba673683ec771097be8bf51ea"
 PINNED_DNS_MISSING_GLUE = "859ebdbd442e6e0756f2c6eff4362705fb87e7e5b594cad5ca4bf3db0149eb28"
 PINNED_DNSSEC = "5563e101780132c2e36e3af78484b67f1a7b7cc27a60280c4bcb9d38845d1143"
 
+# Poll every 50 ms for one second of sleep, then every 250 ms for nine seconds.
+DNS_START_POLL = (
+    "</dev/null >/dev/null 2>&1 & pid=$!; for i in $(seq 1 56); do "
+    "if {readiness}; then exit 0; fi; kill -0 $pid || exit 1; "
+    'if [ "$i" -le 20 ]; then sleep 0.05; else sleep 0.25; fi; done; exit 1'
+)
+
 
 def missing_glue_warning(node, apex, owner, target):
     return (f"DNS node {node!r} zone {apex!r}: delegation {owner!r} to {target!r} "
@@ -99,14 +106,15 @@ def start_knot_primary(name, node, addresses, secondaries):
     setup = ["mount -t tmpfs -o mode=0700,size=16m tmpfs /tmp", "cd /tmp"]
     setup.extend(f"printf %s {quote(data)} > {file}" for file, data in files.items())
     setup.extend(["knotc -c /tmp/knot.conf conf-check", "exec knotd -c /tmp/knot.conf"])
+    readiness = (
+        f"ss -Hlun | grep -Fq '{ip4}:53 ' && "
+        'nsenter --mount="/proc/$pid/ns/mnt" -- knotc -s /tmp/knot.sock status >/dev/null 2>&1'
+    )
     command = (
         "command -v knotd >/dev/null && command -v knotc >/dev/null || { "
         "echo 'dns-lab auth1 requires Knot DNS. Rebuild the research image with example/Dockerfile.' >&2; exit 127; }; "
         f"unshare --mount --propagation private sh -ec {quote('; '.join(setup))} "
-        "</dev/null >/dev/null 2>&1 & pid=$!; for i in $(seq 1 40); do "
-        f"if ss -Hlun | grep -Fq '{ip4}:53 ' && "
-        'nsenter --mount="/proc/$pid/ns/mnt" -- knotc -s /tmp/knot.sock status >/dev/null 2>&1; '
-        "then exit 0; fi; kill -0 $pid || exit 1; sleep 0.25; done; exit 1"
+        + DNS_START_POLL.format(readiness=readiness)
     )
     return {"node": name, "id": f"dns-start-{name}", "command": command}
 
@@ -173,10 +181,11 @@ def start_dns(name, node, addresses, secondaries, public_dir=None, *, warning=No
     setup += signing
     foreground = "-f" if log_transfers else "-g"
     setup += [f"exec named {foreground} -n 1 -U 1 -c /tmp/named.conf"]
-    command = (f"unshare --mount --propagation private sh -ec {quote('; '.join(setup))} "
-               "</dev/null >/dev/null 2>&1 & pid=$!; for i in $(seq 1 40); do "
-               f"if ss -Hlun | grep -Fq '{ip4}:53 '; then exit 0; fi; "
-               "kill -0 $pid || exit 1; sleep 0.25; done; exit 1")
+    readiness = f"ss -Hlun | grep -Fq '{ip4}:53 '"
+    command = (
+        f"unshare --mount --propagation private sh -ec {quote('; '.join(setup))} "
+        + DNS_START_POLL.format(readiness=readiness)
+    )
     if warning is not None:
         command = f"printf '%s\\n' {quote(f'warning: {warning}')}; {command}"
     return {"node": name, "id": f"dns-start-{name}", "command": command}
