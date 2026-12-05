@@ -67,3 +67,24 @@ PATH="$HOME/.elan/toolchains/leanprover--lean4---v4.34.0/bin:$HOME/.bend/bin:$PA
 
 The proof gate is optional; `just check` and `just test` do not require Lean or
 Bend.
+
+## IPLab guide acceptance
+
+Run `just proof-iplab` from the repository root. `GuideVerdict.lean` proves
+that the gate accepts exactly when the strict replay passed, teardown passed,
+and the observed list has one verified record for every expected procedure in
+guide order. The expected list must be nonempty and contain distinct procedure IDs.
+The production gate is `scripts/iplab_verdict.py`. The conformance script
+compares it with the executable Lean model across 1,204 cases with up to two
+expected IDs and two observations. Cases include missing, repeated, extra,
+out-of-order, inconclusive, and failed records.
+
+The same gate requires a matching start event, a successful finish event, and
+one successful attempt for every planned index in order. Lean proves this
+condition, and the bounded Python comparison exercises 640 lifecycle cases,
+including missing, duplicate, and reordered successful steps.
+
+This check models the verdict boundary. Run `just test-iplab` to establish the
+runtime outcomes that feed it. The verifier checks pinned hashes for the guide
+source and each guide's ordered procedure IDs before replay. The proof assumes
+the pinned inventory and per-step observations describe the actual run.

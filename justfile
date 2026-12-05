@@ -160,6 +160,10 @@ proof:
 proof-topology: proof
     cargo test --locked -p mn-topo --test port_model
 
+# Guide completeness proof and bounded comparison with the Python verification gate
+proof-iplab: proof
+    python3 formal/check_guide_verdict.py
+
 # --- docs / cleanup --------------------------------------------------------------
 
 # build the Sphinx docs under docs/_build
