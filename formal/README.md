@@ -88,3 +88,21 @@ This check models the verdict boundary. Run `just test-iplab` to establish the
 runtime outcomes that feed it. The verifier checks pinned hashes for the guide
 source and each guide's ordered procedure IDs before replay. The proof assumes
 the pinned inventory and per-step observations describe the actual run.
+
+## Benchmark evidence acceptance
+
+Run `just proof-benchmarks` from the repository root. `BenchmarkVerdict.lean`
+proves the acceptance rules for paired trials, individual metric verdicts,
+safety property coverage, and complete cases. A directional result requires
+matched conditions, verified warm-ups, at least five alternating usable pairs,
+and a recorded profile. For that metric every observation on the reported
+better side must strictly beat every observation on the other side.
+
+The bounded conformance script compares the executable Lean definitions with
+the production Python verdicts. The Python audit also checks catalog coverage,
+receipt integrity, sample identity, recorded timing order, and the presence
+of runtime work and cleanup observations. The proofs assume those normalized
+observations describe the actual run. Use `just verify-benchmarks` and the
+[benchmark protocol](../docs/research/IPLAB_BENCHMARK_PLAN.md) for the evidence
+contract. Safety conclusions remain specific to the recorded properties and
+launch settings.

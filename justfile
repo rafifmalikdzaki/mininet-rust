@@ -91,6 +91,11 @@ bench-rootless runs="3":
         -e MN_RUST_BIN=/usr/local/bin/mnr -e BENCH_RUNS={{runs}} \
         mnr-rootless:latest sh scripts/bench_scenarios.sh
 
+# List covered benchmark cases or audit a collected evidence manifest
+[positional-arguments]
+verify-benchmarks *args:
+    python3 scripts/verify_benchmarks.py "$@"
+
 # full privileged one-shot (tests + diff ladder + summary)
 root-tests:
     sudo sh scripts/run_root_tests.sh
@@ -163,6 +168,10 @@ proof-topology: proof
 # Guide completeness proof and bounded comparison with the Python verification gate
 proof-iplab: proof
     python3 formal/check_guide_verdict.py
+
+# Benchmark evidence proofs and bounded Python agreement
+proof-benchmarks: proof
+    python3 formal/check_benchmark_verdict.py
 
 # --- docs / cleanup --------------------------------------------------------------
 
