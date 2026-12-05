@@ -9,11 +9,12 @@ use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 type Result<T, E = Box<dyn Error>> = std::result::Result<T, E>;
@@ -582,6 +583,109 @@ impl Drop for Network {
     }
 }
 
+fn set_nonblocking(pipe: &impl AsRawFd) -> io::Result<()> {
+    if unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn read_step_pipe(pipe: &mut impl Read, bytes: &mut Vec<u8>) -> io::Result<Option<usize>> {
+    let mut chunk = [0; 8192];
+    match pipe.read(&mut chunk) {
+        Ok(size) => {
+            bytes.extend_from_slice(&chunk[..size]);
+            Ok(Some(size))
+        }
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn read_buffered_output(pipe: &mut (impl Read + AsRawFd), output: &mut Vec<u8>) -> io::Result<()> {
+    // Another process may still hold a writer. Read only the bytes already
+    // queued instead of waiting for EOF or following subsequent writes.
+    let mut available: libc::c_int = 0;
+    if unsafe { libc::ioctl(pipe.as_raw_fd(), libc::FIONREAD, &mut available) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    pipe.take(available as u64).read_to_end(output)?;
+    Ok(())
+}
+
+fn kill_step_group(child: &Child) -> io::Result<()> {
+    // The group was set up before exec and the leader has not been reaped,
+    // so its PID cannot be reused before this signal.
+    let pgid = child.id() as libc::pid_t;
+    if unsafe { libc::kill(-pgid, libc::SIGKILL) } != 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ESRCH) {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+fn command_output(command: &mut Command, interrupted: &AtomicBool) -> io::Result<Output> {
+    let mut child = command
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdout_pipe = child.stdout.take().unwrap();
+    let mut stderr_pipe = child.stderr.take().unwrap();
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let result = (|| {
+        set_nonblocking(&stdout_pipe)?;
+        set_nonblocking(&stderr_pipe)?;
+        while !interrupted.load(Ordering::SeqCst) {
+            let stdout_read = read_step_pipe(&mut stdout_pipe, &mut stdout)?;
+            let stderr_read = read_step_pipe(&mut stderr_pipe, &mut stderr)?;
+            // Leave the leader unreaped until both pipes are closed so that
+            // interruption can still signal its group during inherited output.
+            if stdout_read == Some(0) && stderr_read == Some(0) {
+                if let Some(status) = child.try_wait()? {
+                    return Ok(Some(status));
+                }
+            }
+            if stdout_read.unwrap_or_default() == 0 && stderr_read.unwrap_or_default() == 0 {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        Ok(None)
+    })();
+    let status = match result {
+        Ok(Some(status)) => status,
+        Ok(None) => {
+            kill_step_group(&child)?;
+            let status = child.wait()?;
+            read_buffered_output(&mut stdout_pipe, &mut stdout)?;
+            read_buffered_output(&mut stderr_pipe, &mut stderr)?;
+            status
+        }
+        Err(error) => {
+            if kill_step_group(&child).is_ok() {
+                let _ = child.wait();
+            }
+            return Err(error);
+        }
+    };
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 fn execute_step<'a>(
     net: &Mininet,
     step: &'a Step,
@@ -604,7 +708,7 @@ fn execute_step<'a>(
                 );
             }
             command.arg("/bin/sh").arg("-c").arg(&step.command);
-            let output = command.output()?;
+            let output = command_output(&mut command, &INTERRUPTED)?;
             let success = output.status.success()
                 && step.expect_stdout.as_ref().is_none_or(|expected| {
                     String::from_utf8_lossy(&output.stdout).contains(expected)
@@ -951,6 +1055,45 @@ fn real_main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn captures_large_command_output_and_preserves_timeout_exit_code() {
+        let interrupted = AtomicBool::new(false);
+        let mut command = Command::new("timeout");
+        command.args([
+            "--kill-after=2s",
+            "5s",
+            "/bin/sh",
+            "-c",
+            "head -c 131072 /dev/zero; head -c 131072 /dev/zero >&2; exit 7",
+        ]);
+        let output = command_output(&mut command, &interrupted).unwrap();
+        assert_eq!(output.status.code(), Some(7));
+        assert_eq!(output.stdout, vec![0; 131072]);
+        assert_eq!(output.stderr, vec![0; 131072]);
+
+        let mut command = Command::new("timeout");
+        command.args(["--kill-after=2s", "0.1s", "sleep", "30"]);
+        let output = command_output(&mut command, &interrupted).unwrap();
+        assert_eq!(output.status.code(), Some(124));
+    }
+
+    #[test]
+    fn captures_delayed_output_from_inherited_pipes() {
+        let mut command = Command::new("timeout");
+        command.args([
+            "--kill-after=2s",
+            "5s",
+            "/bin/sh",
+            "-c",
+            "test -p /dev/stdout && test -p /dev/stderr || exit 2; \
+             echo immediate; (sleep 0.1; echo deferred; echo stderr-deferred >&2) &",
+        ]);
+        let output = command_output(&mut command, &AtomicBool::new(false)).unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"immediate\ndeferred\n");
+        assert_eq!(output.stderr, b"stderr-deferred\n");
+    }
 
     #[test]
     fn accepts_arbitrary_host_switch_topology() {
