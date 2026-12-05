@@ -77,6 +77,14 @@ def lesson_steps(traceroute):
         parts.extend(f'printf "%s\\n" "$result" | {check}' for check in checks)
         return probe(node, name, "; ".join(parts), retry=30)
 
+    yield inspect("r11", "lan-designated-router", "show ip ospf interface r11-eth0", [
+        "grep -F 'State DROther, Priority 0'",
+        "grep -F 'Designated Router (ID) 1.1.1.1 Interface Address 172.16.0.1/'",
+    ])
+    yield inspect("r11", "leaf-route-classes", "show ip ospf route", [
+        f"awk '$1 == \"N\" && $2 == \"172.16.{n}.0/24\" {{seen=1}} END {{exit !seen}}'"
+        for n in range(3)
+    ] + [f"grep -F 'N IA 10.10.{n}.0/30'" for n in (1, 2, 3)])
     yield inspect("r1", "abr-areas", "show ip ospf", [
         "grep -F 'This router is an ABR'", "grep -F 'Area ID: 0.0.0.0 (Backbone)'",
         "grep -F 'Area ID: 0.0.0.1'", "grep -F 'Number of areas attached to this router: 2'",
@@ -96,9 +104,18 @@ def lesson_steps(traceroute):
                 """inside && $1 ~ /^[0-9]/ { print $1 }' | sort | paste -sd, - """
                 f"| grep -Fx '{expected}'")
 
+    def summary_lsas(area, prefixes):
+        expected = ",".join(sorted(prefixes))
+        return (f"""awk '/Link States/ {{ inside = index($0, "Summary Link States (Area {area})") }} """
+                """inside && $1 ~ /^[0-9]/ { print $NF }' | sort | paste -sd, - """
+                f"| grep -Fx '{expected}'")
+
     yield inspect("r1", "area-databases", "show ip ospf database", [
         router_lsas("0.0.0.0", ["1.1.1.1", "2.2.2.2", "3.3.3.3"]),
         router_lsas("0.0.0.1", ["1.1.1.1", "1.1.1.11", "1.1.1.12"]),
+        summary_lsas("0.0.0.0", [f"172.{n}.0.0/22" for n in (16, 17, 18)]),
+        summary_lsas("0.0.0.1", [f"10.10.{n}.0/30" for n in (1, 2, 3)]
+                     + ["172.17.0.0/22", "172.18.0.0/22"]),
         "grep -F 'Summary Link States (Area 0.0.0.0)'", "grep -F 'Net Link States (Area 0.0.0.1)'",
         """awk '$1 == "172.16.0.1" && $2 == "1.1.1.1" { found=1 } END { exit !found }'""",
     ])
@@ -107,6 +124,7 @@ def lesson_steps(traceroute):
         """awk '/Link States/ && $0 !~ /Area 0[.]0[.]0[.]1[)]/ { exit 1 }'""",
     ])
     yield inspect("r2", "summary-suppression", "show ip route ospf", [
+        *[f"grep -F '172.17.{n}.0/24'" for n in (0, 1, 2)],
         "grep -F '172.16.0.0/22'", "grep -F '172.18.0.0/22'",
         "grep -F '172.17.0.0/22' | grep -F 'blackhole'",
         """awk '$2 == "172.16.1.0/24" || $2 == "172.16.2.0/24" { exit 1 }'""",

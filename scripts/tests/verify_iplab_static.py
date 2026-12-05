@@ -71,7 +71,9 @@ def checks():
         ):
             yield router, f"restored-route-{router}-v{family}", (
                 f"ip -{family} route show exact {prefix} | "
-                f"grep -F 'via {gateway} dev {router}-eth1'"
+                f"grep -F 'via {gateway} dev {router}-eth1' && "
+                f"vtysh -N mnr-static-lab-{router} -c 'show {'ip' if family == 4 else 'ipv6'} route' | "
+                f"grep -F 'S>* {prefix}' | grep -F 'via {gateway}, {router}-eth1'"
             )
         yield router, f"vtysh-interfaces-{router}", (
             f"state=$(vtysh -N mnr-static-lab-{router} -c 'show interface'); echo \"$state\"; "
@@ -104,24 +106,27 @@ def pings(phase):
             yield f"h{side}", f"ping-{phase}-h{side}-v{family}", assertion
 
 
-def generate(scenario_path, output):
+def generate(scenario_path, output, scenario_name="static-lab", lesson_checks=checks, timeouts=None):
     scenario = json.loads(scenario_path.read_text())
-    if scenario["name"] != "static-lab":
-        raise ValueError("expected the pinned static-lab scenario")
-    for node, identifier, assertion in checks():
+    if scenario["name"] != scenario_name:
+        raise ValueError(f"expected the pinned {scenario_name} scenario")
+    for node, identifier, assertion in lesson_checks():
         marker = f"IPLAB_CHECK {identifier}"
         # Collect all outcomes even when a missing command or a failed recovery
         # would otherwise stop the runner before a different family is tested.
         command = (f"if LC_ALL=C sh -ec {quote(assertion)}; then echo '{marker} pass'; "
                    f"else echo '{marker} fail'; fi")
-        scenario["steps"].append({"node": node, "id": identifier, "command": command})
+        step = {"node": node, "id": identifier, "command": command}
+        if timeouts and identifier in timeouts:
+            step["timeout_secs"] = timeouts[identifier]
+        scenario["steps"].append(step)
     with output.open("x", encoding="utf-8") as f:
         json.dump(scenario, f, indent=2)
         f.write("\n")
 
 
-def report(run):
-    checks_by_id = {identifier: "missing" for _, identifier, _ in checks()}
+def report(run, lesson_checks=checks):
+    checks_by_id = {identifier: "missing" for _, identifier, _ in lesson_checks()}
     events = [json.loads(line) for line in (run / "events.jsonl").read_text().splitlines()]
     for event in events:
         identifier = event.get("step_id")
@@ -138,8 +143,8 @@ def report(run):
     return 0 if passed else 1
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(scenario_name="static-lab", lesson_checks=checks, description=__doc__, *, timeouts=None):
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("scenario", type=Path, nargs="?")
     parser.add_argument("output", type=Path, nargs="?")
     parser.add_argument("--check-run", type=Path)
@@ -147,10 +152,10 @@ def main():
     if args.check_run is not None:
         if args.scenario or args.output:
             parser.error("--check-run takes only a completed run directory")
-        return report(args.check_run)
+        return report(args.check_run, lesson_checks)
     if not args.scenario or not args.output:
-        parser.error("provide the imported static-lab scenario and a new output file")
-    generate(args.scenario, args.output)
+        parser.error(f"provide the imported {scenario_name} scenario and a new output file")
+    generate(args.scenario, args.output, scenario_name, lesson_checks, timeouts)
     return 0
 
 

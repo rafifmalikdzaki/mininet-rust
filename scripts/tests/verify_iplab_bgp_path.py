@@ -49,6 +49,16 @@ def append_checks(scenario, allow_frr84_recovery=False, traceroute=False):
         )
         add(node, identifier, "set -eu; " + "; ".join(checks), retry=45)
 
+    def cleared_policy(field, phase):
+        # Top-level path attributes differ from nested nexthop metrics.
+        for index, prefix in enumerate(RIGHT):
+            show = vty("r1", f"show bgp ipv4 unicast {prefix} json")
+            check = ("import json, sys; paths=json.load(sys.stdin)['paths']; "
+                     f"assert len(paths) == 2 and all({field!r} not in p for p in paths)")
+            add("r1", f"{phase}-clear-{index}",
+                f'out=$({show}) && printf "%s\\n" "$out" && '
+                f'printf "%s\\n" "$out" | python3 -c {shlex.quote(check)}', retry=25)
+
     def route(node, identifier, prefix, *hops, retry=20):
         checks = [f"route=$(ip -4 route show exact {prefix} proto bgp)",
                   'printf "%s\\n" "$route"']
@@ -94,6 +104,8 @@ def append_checks(scenario, allow_frr84_recovery=False, traceroute=False):
            "no route-map PREFER_R3")
     refresh("r1", "10.10.0.6", "in", "localpref-restore")
 
+    cleared_policy("locPrf", "localpref")
+
     for node, peer, metrics in [("r2", "10.10.0.1", (50, 100)), ("r3", "10.10.0.5", (100, 50))]:
         config(node, f"med-enable-{node}", f"ip prefix-list H3_NET seq 5 permit {RIGHT[0]}",
                f"ip prefix-list H4_NET seq 5 permit {RIGHT[1]}", "route-map MED_TO_R1 permit 10",
@@ -115,20 +127,43 @@ def append_checks(scenario, allow_frr84_recovery=False, traceroute=False):
                "no route-map MED_TO_R1", "no ip prefix-list H3_NET", "no ip prefix-list H4_NET")
         refresh(node, peer, "out", "med-restore")
 
+    cleared_policy("metric", "med")
+    show_zebra = vty("r4", f"show ip route {LEFT[0]}", daemon="zebra")
+    add("r4", "multipath-baseline-config", vty("r4", "show running-config"))
+    add("r4", "multipath-baseline-route", show_zebra)
     config("r4", "multipath-enable", "router bgp 65003", "address-family ipv4 unicast",
            "maximum-paths 2")
     route("r4", "multipath-two", LEFT[0], "10.10.0.13", "10.10.0.17")
+    collect_bgp = vty("r4", "show bgp ipv4 unicast")
+    add("r4", "multipath-bgp-display",
+        f'table=$({collect_bgp}) && printf "%s\\n" "$table" && '
+        """printf "%s\\n" "$table" | grep -E '^[* ]=[[:space:]].*10[.]10[.]0[.](13|17)([[:space:]]|$)'""",
+        retry=25)
+    add("r4", "multipath-zebra-display",
+        f'route=$({show_zebra}) && printf "%s\\n" "$route" && '
+        """printf "%s\\n" "$route" | grep -F '* 10.10.0.13, via r4-eth2' && """
+        """printf "%s\\n" "$route" | grep -F '* 10.10.0.17, via r4-eth3'""",
+        retry=25)
+    if traceroute:
+        # Make the guide's two fixed traceroutes reproducible. Linux normally
+        # randomizes this per network namespace, so different tuples can
+        # collide on one path. Leave the production IPLab conversion alone.
+        add("r4", "multipath-seed",
+            "set -e; sysctl -w net.ipv4.fib_multipath_hash_seed=1; "
+            "ip route get 192.168.0.2 from 192.168.2.2 iif r4-eth0; "
+            "ip route get 192.168.1.2 from 192.168.2.2 iif r4-eth0")
     trace("h3", "trace-ecmp-h1", "192.168.0.2")
     trace("h3", "trace-ecmp-h2", "192.168.1.2")
     trace("h4", "trace-ecmp-h4-h1", "192.168.0.2")
     trace("h4", "trace-ecmp-h4-h2", "192.168.1.2")
+    if traceroute:
+        add("r4", "multipath-seed-restore", "sysctl -w net.ipv4.fib_multipath_hash_seed=0")
     add("r4", "multipath-link-down", "ip link set r4-eth2 down")
     route("r4", "multipath-survivor", LEFT[0], "10.10.0.17")
     add("h3", "multipath-survivor-ping", "ping -n -c 3 -W 2 192.168.0.2", retry=15)
     trace("h3", "trace-survivor", "192.168.0.2")
     add("r4", "multipath-link-up", "ip link set r4-eth2 up")
     next_hops = ("10.10.0.13", "10.10.0.17")
-    show_zebra = vty("r4", f"show ip route {LEFT[0]}", daemon="zebra")
     add("r4", "multipath-zebra-recovered",
         f'route=$({show_zebra}); printf "%s\\n" "$route"; '
         + " && ".join(f'printf "%s\\n" "$route" | grep -F "{hop}," | grep -Fvq inactive'
@@ -228,6 +263,9 @@ def verify_run(run, require_traceroute=False):
                 and sorted(path["metric"] for path in med.values()) == [50, 100],
                 f"{RIGHT[index]}: MED did not select {preferred}")
 
+    baseline_route = stdout("multipath-baseline-route")
+    require(sum(f"{hop}," in baseline_route for hop in PEERS["r4"]) == 1,
+            "expected one installed Zebra next hop before enabling multipath")
     for action in ("two", "survivor", "survivor-ping", "zebra-recovered", "recovered", "single"):
         require(f"multipath-{action}" in completed, f"missing multipath step {action}")
     require("3 packets transmitted, 3 received" in stdout("multipath-survivor-ping"),
