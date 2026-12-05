@@ -451,7 +451,7 @@ fn sample(net: &Mininet, s: &Scenario, dir: &Path, routers: &FrrRouters<'_>) -> 
         let has_daemon = |daemon| match routers.get(node.name.as_str()) {
             Some(router) => router
                 .active_protocol()
-                .is_some_and(|p| p.daemon() == daemon),
+                .is_some_and(|p| p.daemons().contains(&daemon)),
             None => base.join(format!("{daemon}.conf")).exists(),
         };
         let mut probes = vec![
@@ -732,8 +732,8 @@ fn execute_step<'a>(
             Ok(match result {
                 Ok(()) => StepAttempt {
                     stdout: format!(
-                        "started zebra and {} in {}\n",
-                        step.frr.protocol().daemon(),
+                        "started {} in {}\n",
+                        router.daemon_names().join(" and "),
                         router.pathspace
                     )
                     .into_bytes(),
@@ -909,12 +909,14 @@ fn run(
         }
     }
     let captured = capture_frr(s, dir, &routers);
+    // Node services can share the router runtime directory. Stop those
+    // processes before deleting their state.
+    let stopped = net.stop();
     for router in routers.values_mut() {
         if let Err(error) = router.cleanup() {
             cleanup_errors.push(error.to_string());
         }
     }
-    let stopped = net.stop();
     let stopped = if cleanup_errors.is_empty() {
         stopped
     } else {

@@ -20,14 +20,16 @@ pub(crate) enum Protocol {
     Ospf,
     Bgp,
     Static,
+    OspfBgp,
 }
 
 impl Protocol {
-    pub(crate) fn daemon(self) -> &'static str {
+    pub(crate) fn daemons(self) -> &'static [&'static str] {
         match self {
-            Self::Ospf => "ospfd",
-            Self::Bgp => "bgpd",
-            Self::Static => "staticd",
+            Self::Ospf => &["ospfd"],
+            Self::Bgp => &["bgpd"],
+            Self::Static => &["staticd"],
+            Self::OspfBgp => &["ospfd", "bgpd"],
         }
     }
 }
@@ -71,9 +73,25 @@ impl StaticRoute {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "protocol", rename_all = "lowercase", deny_unknown_fields)]
 pub(crate) enum Setup {
-    Ospf { config: PathBuf },
-    Bgp { config: PathBuf },
-    Static { routes: Vec<StaticRoute> },
+    Ospf {
+        config: PathBuf,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        bfd: bool,
+    },
+    Bgp {
+        config: PathBuf,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        rpki: bool,
+    },
+    Static {
+        routes: Vec<StaticRoute>,
+    },
+    OspfBgp {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        bfd: bool,
+        ospf_config: PathBuf,
+        bgp_config: PathBuf,
+    },
 }
 
 impl Setup {
@@ -81,45 +99,75 @@ impl Setup {
         match self {
             Self::Ospf { .. } => Protocol::Ospf,
             Self::Bgp { .. } => Protocol::Bgp,
+            Self::OspfBgp { .. } => Protocol::OspfBgp,
             Self::Static { .. } => Protocol::Static,
         }
     }
 
-    fn read_config(&self, scenario_dir: &Path) -> Result<String> {
-        let (path, protocol) = match self {
-            Self::Ospf { config } => (config, "ospf"),
-            Self::Bgp { config } => (config, "bgp"),
-            Self::Static { routes } => return routes.iter().map(StaticRoute::frr_line).collect(),
+    fn configs(&self, scenario_dir: &Path) -> Result<Vec<(&'static str, String)>> {
+        let read = |path: &Path, protocol| read_config(scenario_dir, path, protocol);
+        let mut configs = match self {
+            Self::Static { routes } => vec![(
+                "staticd",
+                routes
+                    .iter()
+                    .map(StaticRoute::frr_line)
+                    .collect::<Result<String>>()?,
+            )],
+            Self::Ospf { config, .. } => vec![("ospfd", read(config, "ospf")?)],
+            Self::Bgp { config, .. } => vec![("bgpd", read(config, "bgp")?)],
+            Self::OspfBgp {
+                ospf_config,
+                bgp_config,
+                ..
+            } => vec![
+                ("ospfd", read(ospf_config, "ospf")?),
+                ("bgpd", read(bgp_config, "bgp")?),
+            ],
         };
-        if path.as_os_str().is_empty()
-            || path
-                .components()
-                .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
-        {
-            return Err("FRR config must be a relative path inside the scenario directory".into());
+        if self.bfd() {
+            configs.insert(0, ("bfdd", "bfd\nexit\n".into()));
         }
-        let root = scenario_dir.canonicalize()?;
-        let source = root.join(path).canonicalize()?;
-        if !source.starts_with(&root) {
-            return Err("FRR config resolves outside the scenario directory".into());
-        }
-        let mut file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(source)?;
-        if !file.metadata()?.is_file() {
-            return Err("FRR config must be a regular file".into());
-        }
-        let mut config = String::new();
-        file.read_to_string(&mut config)?;
-        if !config.lines().any(|line| {
-            let mut words = line.split_ascii_whitespace();
-            words.next() == Some("router") && words.next() == Some(protocol)
-        }) {
-            return Err(format!("FRR config must contain a router {protocol} statement").into());
-        }
-        Ok(config)
+        Ok(configs)
     }
+
+    pub(crate) fn bfd(&self) -> bool {
+        matches!(
+            self,
+            Self::Ospf { bfd: true, .. } | Self::OspfBgp { bfd: true, .. }
+        )
+    }
+}
+
+fn read_config(scenario_dir: &Path, path: &Path, protocol: &str) -> Result<String> {
+    if path.as_os_str().is_empty()
+        || path
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
+    {
+        return Err("FRR config must be a relative path inside the scenario directory".into());
+    }
+    let root = scenario_dir.canonicalize()?;
+    let source = root.join(path).canonicalize()?;
+    if !source.starts_with(&root) {
+        return Err("FRR config resolves outside the scenario directory".into());
+    }
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(source)?;
+    if !file.metadata()?.is_file() {
+        return Err("FRR config must be a regular file".into());
+    }
+    let mut config = String::new();
+    file.read_to_string(&mut config)?;
+    if !config.lines().any(|line| {
+        let mut words = line.split_ascii_whitespace();
+        words.next() == Some("router") && words.next() == Some(protocol)
+    }) {
+        return Err(format!("FRR config must contain a router {protocol} statement").into());
+    }
+    Ok(config)
 }
 
 pub(crate) fn pathspace(scenario: &str, node: &str) -> String {
@@ -129,7 +177,8 @@ pub(crate) fn pathspace(scenario: &str, node: &str) -> String {
 pub(crate) struct Router {
     pub(crate) pathspace: String,
     protocol: Protocol,
-    config: String,
+    rpki: bool,
+    configs: Vec<(&'static str, String)>,
     config_dir: Option<PathBuf>,
     runtime_dir: Option<PathBuf>,
     daemons: Vec<(&'static str, Child)>,
@@ -143,18 +192,26 @@ impl Router {
         scenario_dir: &Path,
         setup: &Setup,
     ) -> Result<Self> {
-        let config = setup
-            .read_config(scenario_dir)
-            .map_err(|error| match setup {
-                Setup::Static { .. } => format!("FRR static routes for {node}: {error}"),
-                Setup::Ospf { config } | Setup::Bgp { config } => {
-                    format!("FRR config for {node} at {}: {error}", config.display())
-                }
-            })?;
+        let configs = setup.configs(scenario_dir).map_err(|error| match setup {
+            Setup::Static { .. } => format!("FRR static routes for {node}: {error}"),
+            Setup::Ospf { config, .. } | Setup::Bgp { config, .. } => {
+                format!("FRR config for {node} at {}: {error}", config.display())
+            }
+            Setup::OspfBgp {
+                ospf_config,
+                bgp_config,
+                ..
+            } => format!(
+                "FRR configs for {node} at {} and {}: {error}",
+                ospf_config.display(),
+                bgp_config.display()
+            ),
+        })?;
         Ok(Self {
             pathspace: pathspace(scenario, node),
             protocol: setup.protocol(),
-            config,
+            rpki: matches!(setup, Setup::Bgp { rpki: true, .. }),
+            configs,
             config_dir: None,
             runtime_dir: None,
             daemons: Vec::new(),
@@ -168,6 +225,10 @@ impl Router {
 
     pub(crate) fn runtime_dir(&self) -> Option<&Path> {
         self.runtime_dir.as_deref()
+    }
+
+    pub(crate) fn daemon_names(&self) -> Vec<&str> {
+        self.daemons.iter().map(|(name, _)| *name).collect()
     }
 
     pub(crate) fn active_protocol(&self) -> Option<Protocol> {
@@ -184,25 +245,27 @@ impl Router {
             format!("hostname {node}\n").as_bytes(),
         )?;
         write_config(&dir.join("vtysh.conf"), b"")?;
-        let config = dir.join(format!("{}.conf", self.protocol.daemon()));
-        write_config(&config, self.config.as_bytes())?;
-        assign_frr_owner(dir)?;
-        let check = Command::new("timeout")
-            .arg("--kill-after=2s")
-            .arg(format!("{timeout_secs}s"))
-            .args(["vtysh", "-C", "-N", &self.pathspace, "-f"])
-            .arg(config)
-            .output()?;
-        if !check.status.success() {
-            return Err(format!(
-                "FRR config validation failed in {} ({}): {}{}",
-                self.pathspace,
-                check.status,
-                String::from_utf8_lossy(&check.stdout),
-                String::from_utf8_lossy(&check.stderr),
-            )
-            .into());
+        for (daemon, content) in &self.configs {
+            let config = dir.join(format!("{daemon}.conf"));
+            write_config(&config, content.as_bytes())?;
+            let check = Command::new("timeout")
+                .arg("--kill-after=2s")
+                .arg(format!("{timeout_secs}s"))
+                .args(["vtysh", "-C", "-N", &self.pathspace, "-f"])
+                .arg(config)
+                .output()?;
+            if !check.status.success() {
+                return Err(format!(
+                    "FRR config validation failed in {} ({}): {}{}",
+                    self.pathspace,
+                    check.status,
+                    String::from_utf8_lossy(&check.stdout),
+                    String::from_utf8_lossy(&check.stderr),
+                )
+                .into());
+            }
         }
+        assign_frr_owner(dir)?;
         Ok(())
     }
 
@@ -225,14 +288,29 @@ impl Router {
         let dir = self.runtime_dir.insert(dir);
         assign_frr_owner(dir)?;
 
-        for daemon in ["zebra", self.protocol.daemon()] {
+        let has_mgmtd = Path::new("/usr/lib/frr/mgmtd").try_exists()?;
+        let daemons = has_mgmtd
+            .then_some("mgmtd")
+            .into_iter()
+            .chain(std::iter::once("zebra"))
+            .chain(self.configs.iter().map(|(daemon, _)| *daemon));
+        for daemon in daemons {
             let log = File::create(dir.join(format!("{daemon}.log")))?;
-            let child = Command::new("mnexec")
+            let mut launch = Command::new("mnexec");
+            launch
                 .arg("-a")
                 .arg(namespace_pid.to_string())
                 .arg(format!("/usr/lib/frr/{daemon}"))
-                .args(["-N", &self.pathspace, "-f"])
-                .arg(config.join(format!("{daemon}.conf")))
+                .args(if daemon == "bgpd" && self.rpki {
+                    &["-M", "rpki"][..]
+                } else {
+                    &[]
+                })
+                .args(["-N", &self.pathspace]);
+            if !has_mgmtd {
+                launch.arg("-f").arg(config.join(format!("{daemon}.conf")));
+            }
+            let child = launch
                 .arg("-i")
                 .arg(dir.join(format!("{daemon}.pid")))
                 .arg("-z")
@@ -260,12 +338,43 @@ impl Router {
                 if start.elapsed() >= timeout {
                     return Err(format!("timed out starting {daemon} in {}", self.pathspace).into());
                 }
+                let service_socket = if daemon == "mgmtd" {
+                    "mgmtd_be.sock"
+                } else {
+                    "zserv.api"
+                };
                 if is_socket(&dir.join(format!("{daemon}.vty")))?
-                    && is_socket(&dir.join("zserv.api"))?
+                    && is_socket(&dir.join(service_socket))?
                 {
                     break;
                 }
                 thread::sleep(POLL_INTERVAL);
+            }
+        }
+        if has_mgmtd {
+            // Apply each validated file after all management backends have connected.
+            for daemon in std::iter::once("zebra").chain(self.configs.iter().map(|(d, _)| *d)) {
+                let remaining = timeout
+                    .checked_sub(start.elapsed())
+                    .ok_or_else(|| format!("configuration timed out in {}", self.pathspace))?;
+                let result = Command::new("timeout")
+                    .arg("--kill-after=2s")
+                    .arg(format!("{:.6}s", remaining.as_secs_f64().max(0.000001)))
+                    .args(["mnexec", "-a"])
+                    .arg(namespace_pid.to_string())
+                    .args(["vtysh", "-N", &self.pathspace, "-f"])
+                    .arg(config.join(format!("{daemon}.conf")))
+                    .output()?;
+                if !result.status.success() {
+                    return Err(format!(
+                        "configure {daemon} in {} ({}): {}{}",
+                        self.pathspace,
+                        result.status,
+                        String::from_utf8_lossy(&result.stdout),
+                        String::from_utf8_lossy(&result.stderr)
+                    )
+                    .into());
+                }
             }
         }
         self.ready = true;
@@ -411,6 +520,24 @@ mod tests {
     }
 
     #[test]
+    fn ospf_starts_bfdd_before_ospfd_only_when_requested() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("scenarios");
+        for (bfd, expected) in [(false, vec!["ospfd"]), (true, vec!["bfdd", "ospfd"])] {
+            let setup = Setup::Ospf {
+                config: "frr/ospf-multi-area/cr1.conf".into(),
+                bfd,
+            };
+            let names: Vec<_> = setup
+                .configs(&root)
+                .unwrap()
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect();
+            assert_eq!(names, expected);
+        }
+    }
+
+    #[test]
     fn rejects_invalid_config_paths() {
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("scenarios");
         for invalid in [
@@ -422,8 +549,9 @@ mod tests {
         ] {
             let setup = Setup::Ospf {
                 config: invalid.into(),
+                bfd: false,
             };
-            assert!(setup.read_config(&source).is_err(), "{invalid}");
+            assert!(setup.configs(&source).is_err(), "{invalid}");
         }
     }
 
@@ -431,9 +559,10 @@ mod tests {
     fn rejects_config_for_different_protocol() {
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("scenarios");
         let setup = Setup::Bgp {
+            rpki: false,
             config: "frr/ospf-multi-area/cr1.conf".into(),
         };
-        let error = setup.read_config(&source).unwrap_err().to_string();
+        let error = setup.configs(&source).unwrap_err().to_string();
         assert!(error.contains("router bgp"), "{error}");
     }
 }

@@ -150,13 +150,19 @@ The scenario name must be 1–64 ASCII letters, digits, underscores or hyphens. 
 
 A command step has `node`, `command`, optional `timeout_secs` (default 30), optional `retry_secs` (default 0), and optional `expect_stdout` (literal substring). The command is passed to `/bin/sh -c`; for hosts it runs in the node's network namespace, while switch commands run in the container namespace. Zero exit status and, if specified, the stdout match are required. An unsuccessful step is retried until the retry window expires, with one-second intervals; each attempt is bounded by the timeout. A timeout is a failure. Commands share the container filesystem, so use distinct per-router paths for FRR configuration, PID files and zebra/VTY sockets. Redirect daemon output when starting background processes, so they do not keep capture pipes open. FRR and other namespace processes are terminated during teardown; graceful handling of SIGINT and SIGTERM is attempted. SIGKILL, host failure, or container-engine failure cannot be handled by the runner; `--rm` disposes of the container when it exits.
 
-An FRR setup step starts Zebra and one routing daemon on a host node. Place it after the commands that configure that router's interfaces and forwarding.
+An FRR setup step starts Zebra and the selected routing daemons on a host node. Place it after the commands that configure that router's interfaces and forwarding.
 
 ```json
 {"node":"r1","frr":{"protocol":"ospf","config":"frr/ospf-multi-area/cr1.conf"}}
 ```
 
-For `ospf` and `bgp`, the daemon-specific configuration must contain the matching `router ospf` or `router bgp` statement. The path is relative to the scenario JSON directory. Mount that directory when running a custom typed scenario so its config files are available. The runner checks all typed configs for readability and syntax before starting the scenario, then stages them under `/etc/frr/mnr-<scenario>-<node>/`. Each host accepts one FRR setup step, with a single attempt and optional `timeout_secs` (default 30). A successful setup means both daemons started and their sockets are ready. Use subsequent command steps to check protocol convergence.
+For `ospf` and `bgp`, the daemon-specific configuration must contain the matching `router ospf` or `router bgp` statement. The path is relative to the scenario JSON directory. Mount that directory when running a custom typed scenario so its config files are available. The runner checks all typed configs for readability and syntax before starting the scenario, then stages them under `/etc/frr/mnr-<scenario>-<node>/`. Each host accepts one FRR setup step, with a single attempt and optional `timeout_secs` (default 30). A successful setup means the requested daemons started and their sockets are ready. Use subsequent command steps to check protocol convergence.
+
+Use `ospfbgp` when one router runs both protocols. Each daemon reads its own config and uses the same Zebra instance and router pathspace.
+
+```json
+{"node":"r12","frr":{"protocol":"ospfbgp","ospf_config":"frr/r12.ospf.conf","bgp_config":"frr/r12.bgp.conf"}}
+```
 
 For static routing, supply typed routes inline. The runner starts Zebra and
 staticd in the router's namespace. Staticd retains the configured route and
@@ -190,6 +196,11 @@ Apply requires at least one of `delay_ms` (nonnegative integer milliseconds) or 
 The D07 netem preset captures a 20 ms delay and kernel qdisc readback, then applies 100% egress loss without lowering the link. It first checks loss of traffic bound to the impaired egress. It then applies 100% egress loss at the peer so that neither router receives IS-IS hellos over that link. It retries the alternate-path and loopback reachability checks for up to 75 seconds to allow for the adjacency hold timers. After clearing both qdiscs, it checks their absence, direct reachability, and return to the primary path.
 
 Steps may also have a unique `id` of 1–64 ASCII letters, digits, underscores or hyphens. The optional `capture` object names a host `node`, one of its linked interfaces (`interface`), and the IDs of two steps in execution order (`start_step` and `end_step`). The runner waits for tcpdump before the first start-step attempt and stops it after the successful end-step attempt or on failure or interruption. The `clos-ebgp` preset captures ICMP on `lf1-eth2` across the baseline, failover and recovery pings while the scenario takes `lf1-eth0` down and brings it back up.
+
+The four Clos routers use managed FRR steps with configs under
+`frr/clos-ebgp/` relative to the preset. Query the first leaf with
+`vtysh -N mnr-clos-ebgp-lf1 -d bgpd`. The runner archives FRR evidence before
+removing the config and runtime directories.
 
 ### BGP prefix withdrawal and restoration
 
