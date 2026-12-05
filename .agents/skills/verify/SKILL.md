@@ -33,6 +33,44 @@ Rebuild after a runner or image change. Use a clean checkout to attribute an ima
 
 This checks rootless mode, resolves the pinned commit and image ID, checks traceroute and the FRR package, and validates the packaged OSPF scenario and a staticd configuration. A runner predating managed static routes fails this check. A successful doctor exits zero. It does not create an emulated network.
 
+## Guide parity
+
+Run `just test-iplab` for the strict procedure matrix or `just test-iplab ospf-lab`
+for a single lesson. The default builds a source-matched image and derives the
+FRR 10.5 image for `bgp-dc-lab` and the CA and validator image for `secure-bgp-lab`
+when selected. The bundled RPKI image recipe requires Debian Bookworm on amd64.
+Use `--image IMAGE` to supply a base runtime or `--lab-image LAB=IMAGE` to override
+a specific lab. Explicit `--image` uses the supplied runtime for every lab that
+lacks a `--lab-image` override.
+
+Use `IPLAB_PUBLIC_HTTPS=1 just test-iplab static-lab-nat`
+to verify the public `example.com` request through the emulated gateway.
+This case uses a rootless Pasta network. All other replays keep networking
+inside the lab container. A resolver-expiry replay takes about 13 minutes
+because it waits for the guide's actual 120-second TTL and 600-second SOA expiry.
+The unsigned DNS lab uses Knot on `auth1` to preserve the guide's transfer
+denial response. Its secondary and resolver use BIND. The research image
+provides `show_dns_stats [--reset]` for the node's DNS counters.
+
+The matrix copies its importer and verification helpers once into the run's
+`verifier/` directory and checks the pinned sources and ordered procedure IDs
+for all 14 guides. It checks mapped
+live outcomes, preserves strict and assisted BGP runs, and exits nonzero if
+any applicable procedure lacks passing evidence. Read `runs/iplab/run-*/report.md`
+and `report.json` for source locations and diagnostics.
+
+Run `just proof-iplab` after changing the verdict logic. Lean models the
+ordered guide records, teardown gate, and successful step events between a
+matching start and a successful finish. The bounded check compares the model
+with the Python gate. Run `just test-iplab` for live evidence.
+
+For the paired Python–Rust performance and safety comparison, run
+`just verify-benchmarks` to print the full case and property inventory.
+Pass a manifest to audit collected evidence and run `just proof-benchmarks`
+to check the verdict model and Python agreement. Follow the
+[benchmark protocol](../../../docs/research/IPLAB_BENCHMARK_PLAN.md) for
+paired trials, work and cleanup receipts, and safety observations.
+
 ## Drive
 
 ```sh

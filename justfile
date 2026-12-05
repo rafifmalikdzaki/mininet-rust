@@ -97,6 +97,15 @@ root-tests:
 
 # --- research experiments ------------------------------------------------------
 
+# Replay the pinned IPLab guide procedures, or one named lab
+[positional-arguments]
+test-iplab *args:
+    python3 scripts/test_iplab.py "$@"
+
+# Launch a pinned IPLab lesson by name without the verification steps
+iplab-lab lab hold="0":
+    python3 scripts/test_iplab.py {{quote(lab)}} --launch --hold-secs {{quote(hold)}}
+
 # build the research image (FRRouting + experiment runner)
 research-build:
     docker build -f example/Dockerfile -t {{research_image}} .

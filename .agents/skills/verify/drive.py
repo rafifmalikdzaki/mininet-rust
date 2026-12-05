@@ -13,18 +13,25 @@ import tempfile
 from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[3]
-IMPORT = [sys.executable, str(ROOT / "scripts/import_iplab.py")]
+sys.path.insert(0, str(ROOT / "scripts"))
+from iplab_verdict import replay_events_complete
+
 PIN = "e7350122a5ea40490867be1294066708c4755336"
 LABS = {
+    "bgp-isp-lab": "verify_iplab_isp.py",
+    "bgp-ispixp-lab": "verify_iplab_ixp.py",
+    "dhcp-lab": "verify_iplab_dhcp.py",
+    "dns-lab": "verify_iplab_dns.py",
+    "dnssec-lab": "verify_iplab_dnssec.py",
     "static-lab": "verify_iplab_static.py",
+    "secure-bgp-lab": "verify_iplab_rpki.py",
+    "bgp-dc-lab": "verify_iplab_bgp_dc.py",
+    "static-lab-nat": "verify_iplab_gateway.py",
+    "nat-lab": "verify_iplab_nat.py",
+    "vlan-lab": "verify_iplab_vlan.py",
     "ospf-lab": "verify_iplab_ospf.py",
     "bgp-path-lab": "verify_iplab_bgp_path.py",
-}
-BLOCKERS = {
-    "bgp-dc-lab": "vrfs", "bgp-isp-lab": "'transit'", "bgp-ispixp-lab": "'speaker'",
-    "bgp-lab": "startup commands", "dhcp-lab": "dhcp", "dns-lab": "subinterfaces",
-    "dnssec-lab": "subinterfaces", "nat-lab": "fields: nat", "secure-bgp-lab": "'speaker'",
-    "static-lab-nat": "'nat'", "vlan-lab": "stp",
+    "bgp-lab": "verify_iplab_bgp.py",
 }
 
 
@@ -34,12 +41,12 @@ def require(condition, message):
 
 
 def output(*args):
-    return subprocess.check_output(args, cwd=ROOT, text=True).strip()
+    return subprocess.check_output(args, cwd=ROOT, text=True, timeout=60).strip()
 
 
-def record(folder, name, args):
+def record(folder, name, args, *, timeout=900):
     with (folder / (name + ".stdout")).open("w") as stdout, (folder / (name + ".stderr")).open("w") as stderr:
-        return subprocess.run(args, cwd=ROOT, stdout=stdout, stderr=stderr).returncode
+        return subprocess.run(args, cwd=ROOT, stdout=stdout, stderr=stderr, timeout=timeout).returncode
 
 
 def dump(path, value):
@@ -72,39 +79,79 @@ def snapshot(upstream, dest):
     dest.mkdir()
     with tempfile.TemporaryFile() as archive:
         subprocess.run(["git", "-C", upstream, "archive", PIN, "LICENSE", "examples/definitions",
-                        "examples/labs.json", "frr-config"], stdout=archive, check=True)
+                        "examples/labs.json", "examples/guides", "frr-config"], stdout=archive, check=True)
         archive.seek(0)
         with tarfile.open(fileobj=archive) as assets:
             assets.extractall(dest, filter="data")
 
 
-def catalog(source, folder):
+def snapshot_verifier(folder):
+    shutil.copytree(ROOT / "scripts", folder / "verifier", ignore=shutil.ignore_patterns("__pycache__"))
+
+
+def dns_preview_checks(folder, importer, definition):
+    canvas = json.loads(definition.read_text())
+    root = next(node for node in canvas["topology"]["nodes"] if node["name"] == "root1")
+    zone = next(zone for zone in root["dns"]["zones"] if zone["name"] == ".")
+    zone["records"] = [record for record in zone["records"]
+                       if not (record["name"] == "ns.com." and record["type"] in {"A", "AAAA"})]
+    warning = folder / "missing-glue.json"
+    dump(warning, canvas)
+    warning_rc = record(folder, "missing-glue", [*importer, "inspect", warning])
+    warning_text = (folder / "missing-glue.stderr").read_text()
+
+    zone["name"] = "example..com."
+    invalid = folder / "invalid-zone.json"
+    dump(invalid, canvas)
+    invalid_plan = folder / "invalid-scenario.json"
+    preview_rc = record(folder, "invalid-zone-preview", [*importer, "inspect", invalid])
+    convert_rc = record(folder, "invalid-zone-convert", [*importer, "convert", invalid, "-o", invalid_plan])
+    diagnostic = "invalid DNS zone apex 'example..com.'"
+    checks = {
+        "authored_preview": not (folder / "inspect.stderr").stat().st_size,
+        "missing_glue_warning": (warning_rc == 0 and "delegation 'com.' to 'ns.com.'" in warning_text
+                                 and "missing a glue A or AAAA record" in warning_text),
+        "invalid_apex_rejected": (preview_rc == convert_rc == 2 and not invalid_plan.exists()
+                                  and all(diagnostic in (folder / f"invalid-zone-{action}.stderr").read_text()
+                                          for action in ("preview", "convert"))),
+    }
+    artifacts = [str(folder / name) for name in ("missing-glue.stderr", "invalid-zone-preview.stderr",
+                                                 "invalid-zone-convert.stderr")]
+    dump(folder / "dns-preview-checks.json", {"checks": checks, "artifacts": artifacts})
+
+
+def catalog(source, folder, *, selected=None):
+    importer = [sys.executable, folder.parent / "verifier/import_iplab.py"]
     definitions = source / "examples/definitions"
     index = source / "examples/labs.json"
     rows = json.loads(index.read_text())
     names = [row["id"] for row in rows]
-    require(len(set(names)) == len(rows) and set(names) == LABS.keys() | BLOCKERS.keys()
+    require(len(set(names)) == len(rows) and set(names) == LABS.keys()
             and set(names) == {p.stem for p in definitions.glob("*.json")}, "catalog inventory drift")
     results = {}
     for row in rows:
         name = row["id"]
+        if selected is not None and name not in selected:
+            continue
         out = folder / name
         out.mkdir()
         definition = definitions / (name + ".json")
         graph = json.loads(definition.read_text())["topology"]
         try:
-            rc = record(out, "inspect", [*IMPORT, "inspect", definition, "--catalog", index])
+            rc = record(out, "inspect", [*importer, "inspect", definition, "--catalog", index])
             require(rc == 0, "inspect failed")
             info = json.loads((out / "inspect.stdout").read_text())
             require(info["example"] == name and info["node_count"] == len(graph["nodes"])
                     == row["node_count"] and info["link_count"] == len(graph["links"])
                     and info["catalog_protocols"] == row["protocols"], "preview disagrees with source")
-            rc = record(out, "convert", [*IMPORT, "convert", definition, "--asset-root", source,
+            if name == "dns-lab":
+                dns_preview_checks(out, importer, definition)
+            rc = record(out, "convert", [*importer, "convert", definition, "--asset-root", source,
                                          "-o", out / "scenario.json"])
             log = (out / "convert.stderr").read_text().strip()
-            if name in BLOCKERS:
-                require(rc == 2 and BLOCKERS[name] in log and not (out / "convert.stdout").stat().st_size
-                        and not list(out.glob("scenario.json*")), "expected clean unsupported diagnostic")
+            if rc == 2:
+                require(log and not (out / "convert.stdout").stat().st_size
+                        and not list(out.glob("scenario.json*")), "expected clean conversion failure")
                 results[name] = {"status": "unsupported", "diagnostic": log}
                 continue
             require(rc == 0, log)
@@ -117,15 +164,15 @@ def catalog(source, folder):
                     == sorted(nodes.values()), "converted nodes or numbered ports differ")
             if name == "static-lab":
                 preview = out / "preview.json"
-                require(record(out, "inspect-file", [*IMPORT, "inspect", definition,
+                require(record(out, "inspect-file", [*importer, "inspect", definition,
                         "--catalog", index, "-o", preview]) == 0
                         and json.loads(preview.read_text()) == info, "file preview differs from stdout")
-                require(record(out, "renamed", [*IMPORT, "convert", definition, "--asset-root",
+                require(record(out, "renamed", [*importer, "convert", definition, "--asset-root",
                         source, "--name", "static-renamed"]) == 0, "stdout conversion failed")
                 renamed = json.loads((out / "renamed.stdout").read_text())
                 require(renamed == {**scenario, "name": "static-renamed"}, "renamed output differs")
                 before = preview.read_bytes()
-                require(record(out, "collision", [*IMPORT, "convert", definition, "--asset-root",
+                require(record(out, "collision", [*importer, "convert", definition, "--asset-root",
                         source, "-o", preview]) == 2 and preview.read_bytes() == before,
                         "output collision did not preserve existing file")
             results[name] = {"status": "converted", "nodes": len(nodes), "links": len(actual)}
@@ -139,21 +186,51 @@ set -eu
 experiment-runner --validate /plan/scenario.json
 experiment-runner --validate /plan/proof.json
 rc=0
-experiment-runner /plan/proof.json /artifacts/live || rc=$?
+if [ "$1" = "vlan-lab" ]; then
+    /usr/local/bin/mininet-research-entrypoint.sh /plan/proof.json /artifacts/live &
+else
+    experiment-runner /plan/proof.json /artifacts/live &
+fi
+runner=$!
+trap 'kill -TERM "$runner" 2>/dev/null || true; wait "$runner" || true; rc=130' INT TERM
+wait "$runner" || rc=$?
+trap - INT TERM
+if [ "$1" = "vlan-lab" ]; then
+    ovs-vsctl --timeout=5 list-br > /artifacts/ovs.after
+    ovs-appctl -t ovs-vswitchd exit
+    ovs-appctl -t ovsdb-server exit
+fi
 ip netns list > /artifacts/namespaces.after
 ip -o link show type veth > /artifacts/veths.after
 ip -o link show type bridge > /artifacts/bridges.after
-find /etc/frr /run/frr -maxdepth 1 -name 'mnr-*' -print > /artifacts/pathspaces.after
-ps -A -o pid=,comm= > /artifacts/processes.snapshot
-test -s /artifacts/processes.snapshot
-awk '$2 ~ /^(zebra|bgpd|ospfd|staticd|mnexec)$/ { print }' /artifacts/processes.snapshot > /artifacts/processes.after
+for directory in /etc/frr /run/frr; do
+    if [ -d "$directory" ]; then find "$directory" -maxdepth 1 -name 'mnr-*' -print; fi
+done > /artifacts/pathspaces.after
+# Network::stop signals namespace-held descendants after the network teardown.
+# Give the container's init a bounded interval to reap them before recording leaks.
+for attempt in 1 2 3 4 5 6 7 8 9 10; do
+    ps -A -o pid=,comm= > /artifacts/processes.snapshot
+    test -s /artifacts/processes.snapshot
+    awk '$2 ~ /^(mgmtd|zebra|bgpd|ospfd|staticd|bfdd|dhcpcd|mnexec|python3|ovs-vswitchd|ovsdb-server|tcpdump|named|knotd|dhcpd|dhcrelay|dhclient|kea-dhcp[46]|exabgp|krill|routinator)$/ { print }' /artifacts/processes.snapshot > /artifacts/processes.after
+    test -s /artifacts/processes.after || break
+    sleep 0.2
+done
 for f in /artifacts/*.after; do test ! -s "$f" || exit 3; done
 echo "Cleanup verified"
 exit "$rc"
 """
 
 
-def replay(folder, lab, assisted, image):
+def remove_container(name):
+    exists = subprocess.run(["podman", "container", "exists", name], timeout=20).returncode
+    if exists == 0:
+        subprocess.run(["podman", "stop", "--ignore", "--time", "10", name], timeout=20)
+        subprocess.run(["podman", "rm", "--force", "--ignore", name], check=True, timeout=20)
+    elif exists != 1:
+        raise RuntimeError(f"cannot verify removal of {name}")
+
+
+def replay(folder, lab, assisted, image, *, public_https=False):
     variant = lab + ("-assisted" if assisted else "")
     run = folder / variant
     run.mkdir()
@@ -165,44 +242,107 @@ def replay(folder, lab, assisted, image):
     configs = imported / "scenario.json.frr"
     if configs.exists():
         shutil.copytree(configs, plan / configs.name)
-    helper = [sys.executable, ROOT / "scripts/tests" / LABS[lab]]
+    helper = [sys.executable, folder / "verifier/tests" / LABS[lab]]
     args = [*helper, plan / "scenario.json", plan / "proof.json"]
     if lab in {"ospf-lab", "bgp-path-lab"}:
         args.append("--traceroute")
     if assisted:
         args.append("--allow-frr84-recovery")
+    public_https = public_https and lab == "static-lab-nat"
+    if public_https:
+        args.append("--public-https")
     if record(run, "prepare", args):
         return {"status": "failed", "reason": "proof generation", "directory": variant}
+    options = ["--traceroute"] if lab == "bgp-path-lab" else []
+    if public_https:
+        options.append("--public-https")
+    return run_prepared(run, lab, image, public_https=public_https,
+                        assertions=(*helper, *options) if lab != "ospf-lab" else ())
+
+
+def run_prepared(run, lab, image, *, public_https=False, assertions=()):
+    plan = run / "plan"
     artifacts = run / "artifacts"
     artifacts.mkdir()
     name = "iplab-verify-" + uuid4().hex
     args = ["podman", "run", "--name", name, "--pull=never", "--rm", "--init", "--privileged",
-            "--network", "none", "-v", f"{plan}:/plan:ro", "-v", f"{artifacts}:/artifacts",
-            "--entrypoint", "/bin/sh", image, "-ec", IN_CONTAINER]
+            "--network", "pasta" if public_https else "none", "-v", f"{plan}:/plan:ro", "-v", f"{artifacts}:/artifacts",
+            "--entrypoint", "/bin/sh", image, "-ec", IN_CONTAINER, "verify", lab]
     dump(run / "command.json", args)
     try:
-        rc = record(run, "runner", args)
+        rc = record(run, "runner", args, timeout=1020 if lab == "dns-lab" else 900)
     finally:
-        exists = subprocess.run(["podman", "container", "exists", name]).returncode
-        if exists == 0:
-            subprocess.run(["podman", "rm", "-f", name], check=True)
-        elif exists != 1:
-            raise RuntimeError(f"cannot verify removal of {name}")
-    cleanup = "Cleanup verified" in (run / "runner.stdout").read_text().splitlines()
+        remove_container(name)
+    gone = subprocess.run(["podman", "container", "exists", name], timeout=20).returncode == 1
+    inventories = [artifacts / f"{kind}.after" for kind in
+                   ("namespaces", "veths", "bridges", "pathspaces", "processes")]
+    if lab == "vlan-lab":
+        inventories.append(artifacts / "ovs.after")
+    cleanup = gone and all(path.is_file() and path.stat().st_size == 0 for path in inventories)
     event_file = artifacts / "live/events.jsonl"
     steps = json.loads((plan / "proof.json").read_text())["steps"]
     events = [json.loads(line) for line in event_file.read_text().splitlines()] if event_file.exists() else []
-    successful = {e["index"] for e in events if e.get("event") == "step" and e.get("success")}
-    complete = (bool(events) and events[-1].get("event") == "finish" and events[-1].get("success")
-                and successful == set(range(len(steps))))
+    successful = [e["index"] for e in events if e.get("event") == "step" and e.get("success") is True]
+    complete = replay_events_complete(
+        len(steps), successful,
+        correct_start=bool(events) and events[0].get("event") == "start"
+        and events[0].get("scenario") == lab,
+        successful_finish=bool(events) and events[-1].get("event") == "finish"
+        and events[-1].get("success") is True,
+    )
     check = None
-    if lab in {"bgp-path-lab", "static-lab"}:
-        options = ["--traceroute"] if lab == "bgp-path-lab" else []
-        check = record(run, "assertions", [*helper, "--check-run", artifacts / "live", *options])
+    if assertions:
+        check = record(run, "assertions", [*assertions, "--check-run", artifacts / "live"])
     passed = rc == 0 and complete and cleanup and check in (0, None)
     return {"status": "passed" if passed else "failed", "runner_exit": rc,
             "expected_steps": len(steps), "successful_steps": len(successful),
-            "complete_events": bool(complete), "assertions_exit": check, "cleanup_verified": cleanup}
+            "complete_events": bool(complete), "assertions_exit": check, "cleanup_verified": cleanup,
+            "container_removed": gone, "directory": run.name, "public_https": public_https}
+
+
+def dns_diagnostic_replay(folder, image):
+    run = folder / "dns-startup-diagnostics"
+    plan = run / "plan"
+    plan.mkdir(parents=True)
+    fixture = folder / "catalog/dns-lab/missing-glue.json"
+    scenario = plan / "scenario.json"
+    importer = [sys.executable, folder / "verifier/import_iplab.py"]
+    rc = record(run, "convert", [*importer, "convert", fixture, "--asset-root", folder / "source", "-o", scenario])
+    if rc:
+        return {"status": "failed", "reason": "missing-glue fixture conversion", "directory": run.name}
+    proof = json.loads(scenario.read_text())
+    proof["steps"].extend([
+        {"node": "client1", "id": "missing-glue-referral", "command":
+            "set -e; answer=$(dig @10.0.1.2 web.example.com A +norecurse +time=2 +tries=1 "
+            "+noall +authority +additional); echo \"$answer\"; "
+            "echo \"$answer\" | grep -E '^com[.][[:space:]]+[0-9]+[[:space:]]+IN[[:space:]]+NS[[:space:]]+ns[.]com[.]$'; "
+            "! echo \"$answer\" | grep -E '^ns[.]com[.][[:space:]]+.*[[:space:]]A(AAA)?[[:space:]]'"},
+        {"node": "client1", "id": "missing-glue-resolution", "timeout_secs": 20, "command":
+            "set -e; answer=$(dig @10.0.5.2 web.example.com A +time=15 +tries=1 +noall +comments +answer); "
+            "echo \"$answer\"; echo \"$answer\" | grep -F 'status: SERVFAIL'; "
+            "echo \"$answer\" | grep -F 'ANSWER: 0,'"},
+    ])
+    dump(plan / "proof.json", proof)
+    result = run_prepared(run, "dns-lab", image)
+    live = run / "artifacts/live"
+    event_file = live / "events.jsonl"
+    evidence = [str(run / "runner.stderr"), str(event_file)]
+    events = [json.loads(line) for line in event_file.read_text().splitlines()] if event_file.is_file() else []
+    observations = {}
+    for event in events:
+        identifier = event.get("step_id")
+        if identifier in ("dns-start-root1", "missing-glue-referral", "missing-glue-resolution") and event["success"] is True:
+            stdout = live / "steps" / f"{event['index']:04}-attempt-{event['attempt']:04}.stdout"
+            if stdout.is_file():
+                observations[identifier] = stdout.read_text()
+                evidence.append(str(stdout))
+    warning = "delegation 'com.' to 'ns.com.' is missing a glue A or AAAA record"
+    checks = {"startup_warning": warning in observations.get("dns-start-root1", ""),
+              "replay_and_cleanup": result["status"] == "passed"}
+    dump(run / "receipt.json", {"checks": checks, "artifacts": evidence})
+    if result["status"] == "passed" and not checks["startup_warning"]:
+        result.update(status="failed", reason="missing startup warning from root1")
+    return result
 
 
 def main():
@@ -221,12 +361,13 @@ def main():
     folder = args.evidence.resolve()
     folder.mkdir(parents=True, exist_ok=False)
     report = {"upstream": PIN}
+    snapshot_verifier(folder)
     if args.action != "catalog":
         report["doctor"] = doctor(upstream, args.image)
     snapshot(upstream, folder / "source")
     (folder / "catalog").mkdir()
     report["catalog"] = catalog(folder / "source", folder / "catalog")
-    failed = any(row["status"] == "failed" for row in report["catalog"].values())
+    failed = any(row["status"] != "converted" for row in report["catalog"].values())
     dump(folder / "report.json", report)
     if args.action != "catalog":
         tests = record(folder, "importer-tests", [sys.executable, "-m", "unittest", "discover", "-v",
