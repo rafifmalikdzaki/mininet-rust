@@ -1,0 +1,11 @@
+ARG BASE_IMAGE=localhost/mininet-research:latest
+FROM ${BASE_IMAGE}
+RUN set -eu; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends curl; \
+    curl -fsSL --retry 3 https://deb.frrouting.org/frr/keys.gpg -o /usr/share/keyrings/frrouting.gpg; \
+    echo 'bf10935b9296e2ce7c5d9855fa29ef30c35810b0fc4b1f53005494a04a33554d  /usr/share/keyrings/frrouting.gpg' | sha256sum -c -; \
+    echo 'deb [signed-by=/usr/share/keyrings/frrouting.gpg] https://deb.frrouting.org/frr bookworm frr-10.5' > /etc/apt/sources.list.d/frr.list; \
+    apt-get update; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends frr=10.5.5-0~deb12u1; \
+    rm -rf /var/lib/apt/lists/*

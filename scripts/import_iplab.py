@@ -9,11 +9,14 @@ from pathlib import Path
 import re
 import sys
 
+from import_iplab_rpki import convert_rpki
 from import_iplab_bgp import bgp_config
 from import_iplab_combined import loopback, split_config
 from import_iplab_dhcp import convert_dhcp
 from import_iplab_dns import convert_dns, missing_glue_warning
+from import_iplab_dc import convert_dc
 from import_iplab_gateway import convert_pinned_gateway
+from import_iplab_ixp import convert_ixp
 from contextlib import ExitStack
 
 
@@ -657,6 +660,12 @@ def convert(definition, name, asset_root, output_path):
         return convert_pinned_gateway(definition, name, asset_root, output_path, convert)
     if any("dhcp" in n for n in topology["nodes"]):
         return convert_dhcp(definition, name, asset_root, output_path, convert)
+    if definition.get("example") in {"bgp-ispixp-lab", "bgp-isp-lab"}:
+        return convert_ixp(definition, name, asset_root, output_path, convert, seed_directory, router_config)
+    if definition.get("example") == "secure-bgp-lab":
+        return convert_rpki(definition, name, asset_root, output_path, convert, seed_directory, router_config)
+    if definition.get("example") == "bgp-dc-lab":
+        return convert_dc(definition, name, asset_root, output_path, convert, seed_directory, router_config)
     return convert_topology(definition, name, asset_root, output_path)
 
 

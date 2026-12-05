@@ -1,0 +1,17 @@
+# Extend a current Debian bookworm amd64 runner with the private RPKI services.
+# podman build -f example/Dockerfile.rpki --build-arg BASE_IMAGE=localhost/mininet-research:latest -t localhost/mininet-research:rpki .
+ARG BASE_IMAGE=localhost/mininet-research:latest
+FROM ${BASE_IMAGE}
+RUN set -eu; \
+    test "$(dpkg --print-architecture)" = amd64; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ca-certificates curl openssl rsync frr-rpki-rtrlib; \
+    for package in krill routinator; do \
+        case "$package" in krill) subdir=k;; routinator) subdir=r;; esac; \
+        curl -fsSL --retry 3 "https://packages.nlnetlabs.nl/linux/debian/pool/main/$subdir/$package/${package}_0.16.1-1bookworm_amd64.deb" -o "/tmp/$package.deb"; \
+    done; \
+    echo "f8fda54ccc5ac1a463a1498f4da4c8e0a02207829deacaa57a020b26c4538eb5  /tmp/krill.deb" | sha256sum -c -; \
+    echo "1b221b6d322c5e2d7533986e1601d6eafae21eb8d90cc54e511e23e01fd00ad9  /tmp/routinator.deb" | sha256sum -c -; \
+    apt-get install -y --no-install-recommends /tmp/krill.deb /tmp/routinator.deb; \
+    rm -f /tmp/krill.deb /tmp/routinator.deb; \
+    rm -rf /var/lib/apt/lists/*
