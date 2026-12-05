@@ -12,9 +12,28 @@ use std::time::{Duration, Instant};
 const PCAP: &str = "capture.pcap";
 const STDERR: &str = "capture.stderr";
 
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Preset {
+    #[default]
+    Icmp,
+    Bgp,
+}
+
+impl Preset {
+    fn tcpdump_args(&self) -> &'static [&'static str] {
+        match self {
+            Self::Icmp => &["-s", "128", "-w", "-", "--", "icmp"],
+            Self::Bgp => &["-s", "0", "-w", "-", "--", "tcp", "port", "179"],
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Config {
+    #[serde(default)]
+    preset: Preset,
     pub(crate) node: String,
     pub(crate) interface: String,
     pub(crate) start_step: String,
@@ -39,7 +58,8 @@ impl<'a> Capture<'a> {
             .arg(namespace_pid.to_string())
             .args(["tcpdump", "--immediate-mode", "-U", "-i"])
             .arg(&config.interface)
-            .args(["-c", "4096", "-s", "128", "-w", "-", "--", "icmp"])
+            .args(["-c", "4096"])
+            .args(config.preset.tcpdump_args())
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .stdout(artifact_file(&dir.join(PCAP), false)?)
